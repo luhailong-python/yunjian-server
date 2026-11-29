@@ -1,0 +1,301 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync/atomic"
+
+	"city_node/internal/actor"
+	"city_node/internal/auth"
+	"city_node/internal/domain"
+	"city_node/internal/ws"
+)
+
+// Server 提供跨平台 HTTP API + RFC 6455 WebSocket 接入（兼容 PC/Android/iOS/WebGL/微信小游戏）
+type Server struct {
+	nodeID      string
+	publicWsURL string
+	tokens      *auth.TokenManager
+	hub         *actor.CityHub
+	mux         *http.ServeMux
+	sessionSeq  atomic.Int64
+}
+
+func NewServer(nodeID, publicWsURL string, tokens *auth.TokenManager, hub *actor.CityHub) *Server {
+	s := &Server{
+		nodeID:      nodeID,
+		publicWsURL: publicWsURL,
+		tokens:      tokens,
+		hub:         hub,
+		mux:         http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return withCORS(s.mux)
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("/healthz", s.handleHealth)
+	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
+	s.mux.HandleFunc("/api/v1/cities", s.handleCities)
+	s.mux.HandleFunc("/api/v1/cities/", s.handleCityByID)
+	s.mux.HandleFunc("/ws/city", s.handleCityWebSocket)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"node_id": s.nodeID,
+		"service": "yunjian-city-node",
+	})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, domain.LoginResponse{Ok: false, Error: "method not allowed"})
+		return
+	}
+	var req domain.LoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.LoginResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	tok, claims, err := s.tokens.Issue(req.Account, req.Nickname, req.Platform)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.LoginResponse{Ok: false, Error: err.Error()})
+		return
+	}
+	wsURL := s.publicWsURL
+	if wsURL == "" {
+		scheme := "ws"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "wss"
+		}
+		wsURL = fmt.Sprintf("%s://%s/ws/city", scheme, r.Host)
+	}
+	log.Printf("city_node event=login_ok player_id=%s platform=%s", claims.PlayerID, claims.Platform)
+	writeJSON(w, http.StatusOK, domain.LoginResponse{
+		Ok:            true,
+		Token:         tok,
+		PlayerID:      claims.PlayerID,
+		Nickname:      claims.Nickname,
+		WsURL:         wsURL,
+		ServerVersion: "yunjian-city-node/0.1.0",
+	})
+}
+
+func (s *Server) handleCities(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, domain.ListCitiesResponse{
+			Ok:     true,
+			Cities: s.hub.ListSummaries(),
+		})
+	case http.MethodPost:
+		claims, ok := s.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		var req domain.CreateCityRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, domain.CreateCityResponse{Ok: false, Error: "invalid json body"})
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = claims.Nickname + "的云间城"
+		}
+		summary := s.hub.CreateCity(name, claims.PlayerID, claims.Nickname, req.Width, req.Height)
+		log.Printf("city_node event=city_created city_id=%s owner_id=%s", summary.CityID, claims.PlayerID)
+		writeJSON(w, http.StatusCreated, domain.CreateCityResponse{Ok: true, City: &summary})
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleCityByID(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	cityID := strings.TrimPrefix(r.URL.Path, "/api/v1/cities/")
+	cityID = strings.Trim(cityID, "/")
+	cityActor, ok := s.hub.Get(cityID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "city not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, cityActor.Snapshot())
+}
+
+func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	cityID := strings.TrimSpace(r.URL.Query().Get("cityId"))
+
+	var claims auth.Claims
+	var authed bool
+	if token != "" {
+		c, err := s.tokens.Verify(token)
+		if err != nil {
+			http.Error(w, "unauthorized: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		claims = c
+		authed = true
+	}
+
+	conn, err := ws.Upgrade(w, r)
+	if err != nil {
+		log.Printf("city_node event=ws_upgrade_failed err=%v", err)
+		return
+	}
+	defer conn.Close()
+
+	sid := fmt.Sprintf("s_%d", s.sessionSeq.Add(1))
+	session := &actor.Session{
+		SessionID: sid,
+		PlayerID:  claims.PlayerID,
+		Nickname:  claims.Nickname,
+		Outbound:  make(chan string, 128),
+	}
+
+	// 启动专用写协程：从 Actor 出站队列写入 WebSocket
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for frame := range session.Outbound {
+			if err := conn.WriteText(frame); err != nil {
+				return
+			}
+		}
+	}()
+
+	var joinedCity *actor.CityActor
+	defer func() {
+		if joinedCity != nil {
+			joinedCity.Leave(session.SessionID)
+		}
+		close(session.Outbound)
+		<-writeDone
+	}()
+
+	// 若 URL Query 已携带 token 和 cityId，直接加入城池
+	if authed && cityID != "" {
+		if ca, ok := s.hub.Get(cityID); ok {
+			joinedCity = ca
+			joinedCity.Join(session)
+		}
+	}
+
+	for {
+		raw, err := conn.ReadText()
+		if err != nil {
+			return
+		}
+		var env domain.WsEnvelope
+		if err := json.Unmarshal([]byte(raw), &env); err != nil {
+			continue
+		}
+
+		switch env.Type {
+		case "join_city":
+			var p domain.JoinCityPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err != nil {
+				continue
+			}
+			if !authed && p.Token != "" {
+				c, err := s.tokens.Verify(p.Token)
+				if err != nil {
+					return
+				}
+				claims = c
+				authed = true
+				session.PlayerID = c.PlayerID
+				session.Nickname = c.Nickname
+			}
+			if !authed {
+				return
+			}
+			targetID := p.CityID
+			if targetID == "" {
+				targetID = env.CityID
+			}
+			if joinedCity != nil {
+				// 幂等忽略同城重复 join
+				if targetID == cityID {
+					continue
+				}
+				joinedCity.Leave(session.SessionID)
+				joinedCity = nil
+			}
+			if ca, ok := s.hub.Get(targetID); ok {
+				cityID = targetID
+				joinedCity = ca
+				joinedCity.Join(session)
+			}
+		case "place_building":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.PlaceBuildingPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.PlaceBuilding(session, p)
+			}
+		case "bulldoze":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.BulldozePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.Bulldoze(session, p)
+			}
+		case "chat_send":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.ChatPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.Chat(session, p.Text)
+			}
+		}
+	}
+}
+
+func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (auth.Claims, bool) {
+	h := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(h, "Bearer ") {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "missing bearer token"})
+		return auth.Claims{}, false
+	}
+	claims, err := s.tokens.Verify(strings.TrimPrefix(h, "Bearer "))
+	if err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+		return auth.Claims{}, false
+	}
+	return claims, true
+}
+
+func withCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

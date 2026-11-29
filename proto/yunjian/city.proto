@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package yunjian.city.v1;
+
+option go_package = "city_node/proto/yunjian/cityv1;cityv1";
+option csharp_namespace = "Yunjian.Proto.CityV1";
+
+// 云间城记独立多人城建节点契约（不依赖上游回合制 battle 服务）
+// 兼容 PC / Android / iOS / WebGL / 微信小游戏（HTTP + WebSocket JSON/Proto 双承载）
+
+message LoginRequest {
+  string account = 1;
+  string nickname = 2;
+  string platform = 3; // pc | android | ios | webgl_wx
+}
+
+message LoginResponse {
+  bool ok = 1;
+  string error = 2;
+  string token = 3;
+  string player_id = 4;
+  string nickname = 5;
+  string ws_url = 6;
+  string server_version = 7;
+}
+
+message CitySummary {
+  string city_id = 1;
+  string name = 2;
+  string owner_id = 3;
+  string owner_name = 4;
+  int32 width = 5;
+  int32 height = 6;
+  int32 population = 7;
+  int64 treasury = 8;
+  int32 online_players = 9;
+  int32 building_count = 10;
+}
+
+message ListCitiesRequest {}
+
+message ListCitiesResponse {
+  bool ok = 1;
+  string error = 2;
+  repeated CitySummary cities = 3;
+}
+
+message CreateCityRequest {
+  string name = 1;
+  int32 width = 2;
+  int32 height = 3;
+}
+
+message CreateCityResponse {
+  bool ok = 1;
+  string error = 2;
+  CitySummary city = 3;
+}
+
+message TileCell {
+  int32 x = 1;
+  int32 y = 2;
+  string terrain_id = 3; // 如 xter-00 (平地草), xter-10 (深水)
+  int32 elevation = 4;
+}
+
+message BuildingInstance {
+  string instance_id = 1;
+  string asset_id = 2;   // 对齐美术资源包资产 ID，如 xbld-70 / xbld-d0 / xbld-1d
+  int32 x = 3;
+  int32 y = 4;
+  int32 w = 5;
+  int32 h = 6;
+  string owner_id = 7;
+  string owner_name = 8;
+  int64 built_at_unix = 9;
+}
+
+message CityStats {
+  int64 treasury = 1;
+  int32 population = 2;
+  int32 power_produced = 3;
+  int32 power_demand = 4;
+  int32 water_produced = 5;
+  int32 water_demand = 6;
+  int32 game_year = 7;
+  int32 game_month = 8;
+  int32 online_players = 9;
+  int64 server_tick = 10;
+}
+
+message CitySnapshot {
+  string city_id = 1;
+  string name = 2;
+  string owner_id = 3;
+  string owner_name = 4;
+  int32 width = 5;
+  int32 height = 6;
+  CityStats stats = 7;
+  repeated TileCell terrain_overrides = 8;
+  repeated BuildingInstance buildings = 9;
+}
+
+message PlaceBuildingRequest {
+  string asset_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+  int32 w = 4;
+  int32 h = 5;
+}
+
+message BulldozeRequest {
+  int32 x = 1;
+  int32 y = 2;
+}
+
+message BuildingRemovedEvent {
+  string instance_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+  string operator_name = 4;
+}
+
+message ChatMessage {
+  string sender_id = 1;
+  string sender_name = 2;
+  string text = 3;
+  int64 sent_at_unix = 4;
+}
+
+message PresenceEvent {
+  int32 online_players = 1;
+  string player_name = 2;
+  string action = 3; // joined | left
+}
+
+message RealtimeEnvelope {
+  string type = 1;
+  int64 seq = 2;
+  string city_id = 3;
+  string payload_json = 4;
+}

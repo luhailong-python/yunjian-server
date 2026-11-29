@@ -1,0 +1,18 @@
+services:
+  # 云间城记独立多人城建节点（完全不依赖上游回合制 battle 服务）
+  yunjian-city-node:
+    build:
+      context: ../../go/city_node
+      dockerfile: Dockerfile
+    container_name: yunjian-city-node
+    ports:
+      - "18080:18080"
+    environment:
+      - CITY_NODE_LISTEN=:18080
+      - CITY_NODE_DATA_DIR=/data/cities
+    volumes:
+      - yunjian_city_data:/data/cities
+    restart: unless-stopped
+
+volumes:
+  yunjian_city_data:

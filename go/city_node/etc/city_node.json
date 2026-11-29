@@ -1,0 +1,8 @@
+{
+  "listen_addr": ":18080",
+  "public_ws_url": "",
+  "data_dir": "./data/cities",
+  "token_secret": "yunjian-dev-secret-change-in-prod",
+  "tick_interval_ms": 3000,
+  "node_id": "yunjian-city-node-1"
+}
