@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
 	"city_node/internal/domain"
+	"city_node/internal/sim"
 	"city_node/internal/store"
 )
 
@@ -23,49 +25,64 @@ type actorMsg interface {
 	isActorMsg()
 }
 
-type msgJoin struct {
-	session *Session
-}
-
-type msgLeave struct {
-	sessionID string
-}
-
+type msgJoin struct{ session *Session }
+type msgLeave struct{ sessionID string }
 type msgPlace struct {
 	session *Session
 	req     domain.PlaceBuildingPayload
 }
-
+type msgPlaceZone struct {
+	session *Session
+	req     domain.PlaceZonePayload
+}
+type msgPlaceUnderground struct {
+	session *Session
+	req     domain.PlaceUndergroundPayload
+}
+type msgEditTerrain struct {
+	session *Session
+	req     domain.EditTerrainPayload
+}
 type msgBulldoze struct {
 	session *Session
 	req     domain.BulldozePayload
 }
-
+type msgSetBudget struct {
+	session *Session
+	req     domain.SetBudgetPayload
+}
+type msgTriggerDisaster struct {
+	session *Session
+	req     domain.TriggerDisasterPayload
+}
+type msgDispatchEmergency struct {
+	session *Session
+	req     domain.DispatchEmergencyPayload
+}
+type msgForceTick struct{ done chan struct{} }
 type msgChat struct {
 	session *Session
 	text    string
 }
+type msgSummary struct{ reply chan domain.CitySummary }
+type msgSnapshot struct{ reply chan domain.CitySnapshot }
+type msgStop struct{ done chan struct{} }
 
-type msgSummary struct {
-	reply chan domain.CitySummary
-}
-
-type msgSnapshot struct {
-	reply chan domain.CitySnapshot
-}
-
-type msgStop struct {
-	done chan struct{}
-}
-
-func (msgJoin) isActorMsg()     {}
-func (msgLeave) isActorMsg()    {}
-func (msgPlace) isActorMsg()    {}
-func (msgBulldoze) isActorMsg() {}
-func (msgChat) isActorMsg()     {}
-func (msgSummary) isActorMsg()  {}
-func (msgSnapshot) isActorMsg() {}
-func (msgStop) isActorMsg()     {}
+func (msgJoin) isActorMsg()              {}
+func (msgLeave) isActorMsg()             {}
+func (msgPlace) isActorMsg()             {}
+func (msgPlaceZone) isActorMsg()         {}
+func (msgPlaceUnderground) isActorMsg()  {}
+func (msgEditTerrain) isActorMsg()       {}
+func (msgBulldoze) isActorMsg()          {}
+func (msgSetBudget) isActorMsg()         {}
+func (msgTriggerDisaster) isActorMsg()   {}
+func (msgDispatchEmergency) isActorMsg() {}
+func (msgForceTick) isActorMsg()         {}
+func (msgChat) isActorMsg()              {}
+func (msgSummary) isActorMsg()           {}
+func (msgSnapshot) isActorMsg()          {}
+func (msgStop) isActorMsg()              {}
 
 // CityActor 遵循 Actor 模型：每座城池独立协程串行消费消息、状态私有、广播不可变 JSON 帧
 type CityActor struct {
@@ -77,18 +94,24 @@ type CityActor struct {
 	tickInterval time.Duration
 
 	// 以下字段严格归 Actor 单协程私有，外部禁止直接访问
-	name      string
-	ownerID   string
-	ownerName string
-	width     int
-	height    int
-	stats     domain.CityStats
-	terrain   map[[2]int]domain.TileCell
-	buildings map[string]domain.BuildingInstance
-	occupancy map[[2]int]string
-	sessions  map[string]*Session
-	seq       int64
-	dirty     bool
+	name             string
+	ownerID          string
+	ownerName        string
+	width            int
+	height           int
+	stats            domain.CityStats
+	terrain          map[[2]int]domain.TileCell
+	zones            map[[2]int]domain.ZoneCell
+	underground      map[[2]int]domain.UndergroundCell
+	buildings        map[string]domain.BuildingInstance
+	occupancy        map[[2]int]string
+	disasters        map[string]domain.DisasterInstance
+	recentNews       []domain.NewsEvent
+	sessions         map[string]*Session
+	milestonePop500  bool
+	milestonePop1000 bool
+	seq              int64
+	dirty            bool
 }
 
 func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval time.Duration) *CityActor {
@@ -101,6 +124,15 @@ func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval tim
 	}
 	if h < 8 || h > 128 {
 		h = 24
+	}
+	if snap.Stats.Budget.TaxResidential == 0 && snap.Stats.Budget.TaxCommercial == 0 && snap.Stats.Budget.TaxIndustrial == 0 && snap.Stats.Budget.FundingServices == 0 {
+		snap.Stats.Budget = domain.BudgetPolicy{
+			TaxResidential:   7,
+			TaxCommercial:    7,
+			TaxIndustrial:    7,
+			FundingServices:  100,
+			FundingTransport: 100,
+		}
 	}
 	a := &CityActor{
 		cityID:       snap.CityID,
@@ -115,17 +147,31 @@ func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval tim
 		height:       h,
 		stats:        snap.Stats,
 		terrain:      make(map[[2]int]domain.TileCell, len(snap.TerrainOverrides)),
+		zones:        make(map[[2]int]domain.ZoneCell, len(snap.Zones)),
+		underground:  make(map[[2]int]domain.UndergroundCell, len(snap.Underground)),
 		buildings:    make(map[string]domain.BuildingInstance, len(snap.Buildings)),
 		occupancy:    make(map[[2]int]string, len(snap.Buildings)*2),
+		disasters:    make(map[string]domain.DisasterInstance, len(snap.Disasters)),
+		recentNews:   append([]domain.NewsEvent(nil), snap.RecentNews...),
 		sessions:     make(map[string]*Session),
 	}
 	for _, t := range snap.TerrainOverrides {
 		a.terrain[[2]int{t.X, t.Y}] = t
 	}
+	for _, z := range snap.Zones {
+		a.zones[[2]int{z.X, z.Y}] = z
+	}
+	for _, u := range snap.Underground {
+		a.underground[[2]int{u.X, u.Y}] = u
+	}
 	for _, b := range snap.Buildings {
 		a.registerBuilding(b)
 	}
-	a.recomputeCapacityStats()
+	for _, d := range snap.Disasters {
+		a.disasters[d.DisasterID] = d
+	}
+	a.recomputeAllAutoTiles()
+	a.recomputeUtilitiesAndStats()
 	go a.loop()
 	return a
 }
@@ -139,24 +185,33 @@ func (a *CityActor) send(msg actorMsg) bool {
 	}
 }
 
-func (a *CityActor) Join(s *Session) {
-	a.send(msgJoin{session: s})
+func (a *CityActor) Join(s *Session)                                       { a.send(msgJoin{session: s}) }
+func (a *CityActor) Leave(sessionID string)                                { a.send(msgLeave{sessionID: sessionID}) }
+func (a *CityActor) PlaceBuilding(s *Session, r domain.PlaceBuildingPayload) { a.send(msgPlace{session: s, req: r}) }
+func (a *CityActor) PlaceZone(s *Session, r domain.PlaceZonePayload)       { a.send(msgPlaceZone{session: s, req: r}) }
+func (a *CityActor) PlaceUnderground(s *Session, r domain.PlaceUndergroundPayload) {
+	a.send(msgPlaceUnderground{session: s, req: r})
 }
-
-func (a *CityActor) Leave(sessionID string) {
-	a.send(msgLeave{sessionID: sessionID})
+func (a *CityActor) EditTerrain(s *Session, r domain.EditTerrainPayload)   { a.send(msgEditTerrain{session: s, req: r}) }
+func (a *CityActor) Bulldoze(s *Session, r domain.BulldozePayload)         { a.send(msgBulldoze{session: s, req: r}) }
+func (a *CityActor) SetBudget(s *Session, r domain.SetBudgetPayload)       { a.send(msgSetBudget{session: s, req: r}) }
+func (a *CityActor) TriggerDisaster(s *Session, r domain.TriggerDisasterPayload) {
+	a.send(msgTriggerDisaster{session: s, req: r})
 }
-
-func (a *CityActor) PlaceBuilding(s *Session, req domain.PlaceBuildingPayload) {
-	a.send(msgPlace{session: s, req: req})
+func (a *CityActor) DispatchEmergency(s *Session, r domain.DispatchEmergencyPayload) {
+	a.send(msgDispatchEmergency{session: s, req: r})
 }
+func (a *CityActor) Chat(s *Session, text string) { a.send(msgChat{session: s, text: text}) }
 
-func (a *CityActor) Bulldoze(s *Session, req domain.BulldozePayload) {
-	a.send(msgBulldoze{session: s, req: req})
-}
-
-func (a *CityActor) Chat(s *Session, text string) {
-	a.send(msgChat{session: s, text: text})
+// ForceTick 供自动化测试确定性推进一次城池模拟 Tick
+func (a *CityActor) ForceTick() {
+	done := make(chan struct{})
+	if a.send(msgForceTick{done: done}) {
+		select {
+		case <-done:
+		case <-a.stopped:
+		}
+	}
 }
 
 func (a *CityActor) Summary() domain.CitySummary {
@@ -212,8 +267,23 @@ func (a *CityActor) loop() {
 				a.handleLeave(m.sessionID)
 			case msgPlace:
 				a.handlePlace(m.session, m.req)
+			case msgPlaceZone:
+				a.handlePlaceZone(m.session, m.req)
+			case msgPlaceUnderground:
+				a.handlePlaceUnderground(m.session, m.req)
+			case msgEditTerrain:
+				a.handleEditTerrain(m.session, m.req)
 			case msgBulldoze:
 				a.handleBulldoze(m.session, m.req)
+			case msgSetBudget:
+				a.handleSetBudget(m.session, m.req)
+			case msgTriggerDisaster:
+				a.handleTriggerDisaster(m.session, m.req)
+			case msgDispatchEmergency:
+				a.handleDispatchEmergency(m.session, m.req)
+			case msgForceTick:
+				a.handleTick(true)
+				close(m.done)
 			case msgChat:
 				a.handleChat(m.session, m.text)
 			case msgSummary:
@@ -226,7 +296,7 @@ func (a *CityActor) loop() {
 				return
 			}
 		case <-ticker.C:
-			a.handleTick()
+			a.handleTick(false)
 		}
 	}
 }
@@ -234,11 +304,7 @@ func (a *CityActor) loop() {
 func (a *CityActor) handleJoin(s *Session) {
 	a.sessions[s.SessionID] = s
 	a.stats.OnlinePlayers = len(a.sessions)
-
-	// 先向新进入的城主下发完整城池快照
 	a.sendTo(s, "city_snapshot", a.buildSnapshot())
-
-	// 再向城池内所有在线城主广播成员加入动态
 	a.broadcast("player_presence", domain.PresencePayload{
 		OnlinePlayers: len(a.sessions),
 		PlayerName:    s.Nickname,
@@ -292,35 +358,194 @@ func (a *CityActor) handlePlace(s *Session, req domain.PlaceBuildingPayload) {
 	}
 	a.stats.Treasury -= rule.BuildCost
 	a.registerBuilding(inst)
-	a.recomputeCapacityStats()
+
+	// 自动拼接四方向路网与输电线（并刷新受影响的 4 个相邻格）
+	var neighborUpdates []domain.BuildingInstance
+	if sim.IsRoadAsset(inst.AssetID) {
+		inst, neighborUpdates = a.retileNetworkAround(inst.InstanceID, sim.IsRoadAsset, sim.ResolveRoadAsset)
+	} else if sim.IsPowerLineAsset(inst.AssetID) {
+		inst, neighborUpdates = a.retileNetworkAround(inst.InstanceID, sim.IsPowerLineAsset, sim.ResolvePowerLineAsset)
+	}
+
+	a.recomputeUtilitiesAndStats()
+	inst = a.buildings[inst.InstanceID]
 	a.dirty = true
 	a.persistIfDirty()
 
 	a.broadcast("building_placed", inst)
+	if len(neighborUpdates) > 0 {
+		a.broadcast("buildings_updated", domain.BuildingsUpdatedPayload{Updated: neighborUpdates})
+	}
+	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) handlePlaceZone(s *Session, req domain.PlaceZonePayload) {
+	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
+		a.sendError(s, "OUT_OF_BOUNDS", "zone out of map bounds")
+		return
+	}
+	if a.isWaterTile(req.X, req.Y) {
+		a.sendError(s, "WATER_TILE", "cannot zone water tiles")
+		return
+	}
+	if !strings.HasPrefix(strings.ToLower(req.ZoneID), "zone-") {
+		a.sendError(s, "INVALID_ZONE", "invalid zone id")
+		return
+	}
+	const zoneCost int64 = 25
+	if a.stats.Treasury < zoneCost {
+		a.sendError(s, "INSUFFICIENT_TREASURY", "insufficient treasury for zoning")
+		return
+	}
+	a.stats.Treasury -= zoneCost
+	z := domain.ZoneCell{X: req.X, Y: req.Y, ZoneID: strings.ToLower(req.ZoneID)}
+	a.zones[[2]int{req.X, req.Y}] = z
+	a.dirty = true
+	a.persistIfDirty()
+
+	a.broadcast("zone_updated", domain.ZoneUpdatedPayload{Zone: z, Removed: false})
+	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) handlePlaceUnderground(s *Session, req domain.PlaceUndergroundPayload) {
+	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
+		a.sendError(s, "OUT_OF_BOUNDS", "underground tile out of bounds")
+		return
+	}
+	const pipeCost int64 = 15
+	if a.stats.Treasury < pipeCost {
+		a.sendError(s, "INSUFFICIENT_TREASURY", "insufficient treasury for water pipe")
+		return
+	}
+	k := [2]int{req.X, req.Y}
+	if _, exists := a.underground[k]; exists {
+		return
+	}
+	a.stats.Treasury -= pipeCost
+	a.underground[k] = domain.UndergroundCell{X: req.X, Y: req.Y, AssetID: "xund-10"}
+	updated := a.retilePipesAround(req.X, req.Y)
+	a.recomputeUtilitiesAndStats()
+	// 更新通水后的最新状态
+	for i := range updated {
+		if latest, ok := a.underground[[2]int{updated[i].X, updated[i].Y}]; ok {
+			updated[i] = latest
+		}
+	}
+	a.dirty = true
+	a.persistIfDirty()
+
+	a.broadcast("underground_updated", domain.UndergroundUpdatedPayload{Updated: updated})
+	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) handleEditTerrain(s *Session, req domain.EditTerrainPayload) {
+	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
+		a.sendError(s, "OUT_OF_BOUNDS", "terrain tile out of bounds")
+		return
+	}
+	k := [2]int{req.X, req.Y}
+	if a.occupancy[k] != "" {
+		a.sendError(s, "OCCUPIED", "bulldoze building before editing terrain")
+		return
+	}
+	const editCost int64 = 30
+	if a.stats.Treasury < editCost {
+		a.sendError(s, "INSUFFICIENT_TREASURY", "insufficient treasury for terrain edit")
+		return
+	}
+	cur, ok := a.terrain[k]
+	if !ok {
+		cur = domain.TileCell{X: req.X, Y: req.Y, TerrainID: "xter-00", Elevation: 0}
+	}
+	switch strings.ToLower(req.Action) {
+	case "raise":
+		if cur.Elevation < 3 {
+			cur.Elevation++
+			cur.TerrainID = "xter-00"
+		}
+	case "lower":
+		if cur.Elevation > 0 {
+			cur.Elevation--
+		}
+	case "water":
+		cur.Elevation = 0
+		cur.TerrainID = "xter-10"
+		delete(a.zones, k)
+	case "land":
+		cur.TerrainID = "xter-00"
+	default:
+		a.sendError(s, "INVALID_ACTION", "unknown terrain action")
+		return
+	}
+	a.stats.Treasury -= editCost
+	a.terrain[k] = cur
+	a.recomputeUtilitiesAndStats()
+	a.dirty = true
+	a.persistIfDirty()
+
+	a.broadcast("terrain_updated", domain.TerrainUpdatedPayload{Tile: cur})
 	a.broadcast("city_tick", a.stats)
 }
 
 func (a *CityActor) handleBulldoze(s *Session, req domain.BulldozePayload) {
-	instID, ok := a.occupancy[[2]int{req.X, req.Y}]
+	k := [2]int{req.X, req.Y}
+	if req.Underground {
+		if _, ok := a.underground[k]; !ok {
+			a.sendError(s, "EMPTY_TILE", "no underground pipe at target tile")
+			return
+		}
+		delete(a.underground, k)
+		updated := a.retilePipesAround(req.X, req.Y)
+		a.recomputeUtilitiesAndStats()
+		a.dirty = true
+		a.persistIfDirty()
+		a.broadcast("underground_updated", domain.UndergroundUpdatedPayload{
+			Updated: updated,
+			Removed: []domain.Coord{{X: req.X, Y: req.Y}},
+		})
+		a.broadcast("city_tick", a.stats)
+		return
+	}
+
+	instID, ok := a.occupancy[k]
 	if !ok || instID == "" {
-		a.sendError(s, "EMPTY_TILE", "no building at target tile")
+		// 若地表无建筑但有规划分区，则清除分区
+		if z, hasZone := a.zones[k]; hasZone {
+			delete(a.zones, k)
+			a.dirty = true
+			a.persistIfDirty()
+			a.broadcast("zone_updated", domain.ZoneUpdatedPayload{Zone: z, Removed: true})
+			return
+		}
+		a.sendError(s, "EMPTY_TILE", "no building or zone at target tile")
 		return
 	}
 	b, exists := a.buildings[instID]
 	if !exists {
-		delete(a.occupancy, [2]int{req.X, req.Y})
+		delete(a.occupancy, k)
 		return
 	}
+	wasRoad := sim.IsRoadAsset(b.AssetID)
+	wasPower := sim.IsPowerLineAsset(b.AssetID)
+
 	for dx := 0; dx < maxInt(1, b.W); dx++ {
 		for dy := 0; dy < maxInt(1, b.H); dy++ {
-			k := [2]int{b.X + dx, b.Y + dy}
-			if a.occupancy[k] == instID {
-				delete(a.occupancy, k)
+			cell := [2]int{b.X + dx, b.Y + dy}
+			if a.occupancy[cell] == instID {
+				delete(a.occupancy, cell)
 			}
 		}
 	}
 	delete(a.buildings, instID)
-	a.recomputeCapacityStats()
+
+	var neighborUpdates []domain.BuildingInstance
+	if wasRoad {
+		neighborUpdates = a.retileNeighborsOnly(b.X, b.Y, sim.IsRoadAsset, sim.ResolveRoadAsset)
+	} else if wasPower {
+		neighborUpdates = a.retileNeighborsOnly(b.X, b.Y, sim.IsPowerLineAsset, sim.ResolvePowerLineAsset)
+	}
+
+	a.recomputeUtilitiesAndStats()
 	a.dirty = true
 	a.persistIfDirty()
 
@@ -330,7 +555,84 @@ func (a *CityActor) handleBulldoze(s *Session, req domain.BulldozePayload) {
 		Y:            req.Y,
 		OperatorName: s.Nickname,
 	})
+	if len(neighborUpdates) > 0 {
+		a.broadcast("buildings_updated", domain.BuildingsUpdatedPayload{Updated: neighborUpdates})
+	}
 	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) handleSetBudget(s *Session, req domain.SetBudgetPayload) {
+	b := a.stats.Budget
+	b.TaxResidential = clampInt(req.TaxResidential, 0, 20)
+	b.TaxCommercial = clampInt(req.TaxCommercial, 0, 20)
+	b.TaxIndustrial = clampInt(req.TaxIndustrial, 0, 20)
+	if req.FundingServices >= 0 {
+		b.FundingServices = clampInt(req.FundingServices, 0, 100)
+	}
+	if req.FundingTransport >= 0 {
+		b.FundingTransport = clampInt(req.FundingTransport, 0, 100)
+	}
+	switch strings.ToLower(req.BondAction) {
+	case "issue":
+		if b.BondDebt < 100000 {
+			b.BondDebt += 10000
+			a.stats.Treasury += 10000
+			a.publishNews("发行云间市政仙券", fmt.Sprintf("城主 %s 发行 10,000 两市政债券以资助城建工程。", s.Nickname), "illustration-planning")
+		}
+	case "repay":
+		if b.BondDebt >= 10000 && a.stats.Treasury >= 10000 {
+			b.BondDebt -= 10000
+			a.stats.Treasury -= 10000
+		}
+	}
+	a.stats.Budget = b
+	a.recomputeUtilitiesAndStats()
+	a.dirty = true
+	a.persistIfDirty()
+	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) handleTriggerDisaster(s *Session, req domain.TriggerDisasterPayload) {
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	if kind != "fire" && kind != "tornado" {
+		kind = "fire"
+	}
+	x := clampInt(req.X, 0, a.width-1)
+	y := clampInt(req.Y, 0, a.height-1)
+	a.seq++
+	d := domain.DisasterInstance{
+		DisasterID: fmt.Sprintf("dis_%d_%d", time.Now().UnixMilli(), a.seq),
+		Kind:       kind,
+		X:          x,
+		Y:          y,
+		TTLTicks:   10,
+	}
+	a.disasters[d.DisasterID] = d
+	a.dirty = true
+
+	if kind == "fire" {
+		a.publishNews("城内火警速报", fmt.Sprintf("坐标 (%d,%d) 突发火情！请尽快调度消防救灾。", x, y), "illustration-404")
+	} else {
+		a.publishNews("灵风异象预警", fmt.Sprintf("坐标 (%d,%d) 出现强旋风过境，请市民注意避险！", x, y), "illustration-405")
+	}
+	a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
+}
+
+func (a *CityActor) handleDispatchEmergency(s *Session, req domain.DispatchEmergencyPayload) {
+	cleared := 0
+	for id, d := range a.disasters {
+		if absInt(d.X-req.X)+absInt(d.Y-req.Y) <= 3 {
+			delete(a.disasters, id)
+			cleared++
+		}
+	}
+	if cleared > 0 {
+		a.dirty = true
+		a.publishNews("救灾捷报", fmt.Sprintf("城主 %s 紧急派遣救灾队抵达 (%d,%d)，成功平息 %d 处灾情！", s.Nickname, req.X, req.Y, cleared), "illustration-recovery")
+		a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
+	} else {
+		a.sendError(s, "NO_DISASTER_NEARBY", "no active disaster within dispatch radius")
+	}
 }
 
 func (a *CityActor) handleChat(s *Session, text string) {
@@ -348,8 +650,8 @@ func (a *CityActor) handleChat(s *Session, text string) {
 	})
 }
 
-func (a *CityActor) handleTick() {
-	if len(a.sessions) == 0 {
+func (a *CityActor) handleTick(forced bool) {
+	if !forced && len(a.sessions) == 0 {
 		a.persistIfDirty()
 		return
 	}
@@ -359,19 +661,268 @@ func (a *CityActor) handleTick() {
 		a.stats.GameMonth = 1
 		a.stats.GameYear++
 	}
-	var tax int64
+
+	// 1. 推进活跃灾害（旋风移动 / 倒计时自然消退）
+	if len(a.disasters) > 0 {
+		for id, d := range a.disasters {
+			d.TTLTicks--
+			if d.TTLTicks <= 0 {
+				delete(a.disasters, id)
+				continue
+			}
+			if d.Kind == "tornado" {
+				d.X = clampInt(d.X+int((a.stats.ServerTick%3)-1), 0, a.width-1)
+				d.Y = clampInt(d.Y+int(((a.stats.ServerTick/2)%3)-1), 0, a.height-1)
+			}
+			a.disasters[id] = d
+		}
+		a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
+	}
+
+	// 2. 分区 RCI 自动成长：每个 Tick 最多自然生长 2 栋满足（正需求 + 有路可达 + 供电充足）的规划格
+	grown := 0
+	for coord, z := range a.zones {
+		if grown >= 2 {
+			break
+		}
+		if a.occupancy[coord] != "" || a.isWaterTile(coord[0], coord[1]) {
+			continue
+		}
+		if !sim.HasNearbyRoad(coord[0], coord[1], a.width, a.height, a.occupancy, a.buildings) {
+			continue
+		}
+		watered := a.isCoordWatered(coord)
+		assetID, role := sim.PickGrowthAssetForZone(z.ZoneID, watered, a.stats.ServerTick, coord[0], coord[1])
+		if assetID == "" {
+			continue
+		}
+		if (role == "R" && a.stats.RciR <= 0) || (role == "C" && a.stats.RciC <= 0) || (role == "I" && a.stats.RciI <= 0) {
+			continue
+		}
+		if a.stats.PowerProduced <= a.stats.PowerDemand {
+			continue
+		}
+		a.seq++
+		inst := domain.BuildingInstance{
+			InstanceID:  fmt.Sprintf("grow_%s_%d_%d", a.cityID, a.stats.ServerTick, a.seq),
+			AssetID:     assetID,
+			X:           coord[0],
+			Y:           coord[1],
+			W:           1,
+			H:           1,
+			OwnerID:     "zone_growth",
+			OwnerName:   "自然兴建",
+			BuiltAtUnix: time.Now().Unix(),
+		}
+		a.registerBuilding(inst)
+		a.recomputeUtilitiesAndStats()
+		inst = a.buildings[inst.InstanceID]
+		a.broadcast("building_placed", inst)
+		grown++
+	}
+
+	// 3. 财政结算：按 R/C/I 税率收税，扣除市政维护与债券利息
+	a.recomputeUtilitiesAndStats()
+	var taxIncome int64
+	var upkeep int64
 	for _, b := range a.buildings {
-		if r, ok := domain.LookupBuildingRule(b.AssetID, b.W, b.H); ok {
-			tax += r.TaxPerTick
+		r, ok := domain.LookupBuildingRule(b.AssetID, b.W, b.H)
+		if !ok {
+			continue
+		}
+		if r.TaxPerTick > 0 && b.Powered {
+			rate := 7
+			switch sim.ClassifyBuildingRole(b.AssetID) {
+			case "R":
+				rate = a.stats.Budget.TaxResidential
+			case "C":
+				rate = a.stats.Budget.TaxCommercial
+			case "I":
+				rate = a.stats.Budget.TaxIndustrial
+			}
+			mult := int64(rate)
+			if b.Watered {
+				mult += 2 // 供水覆盖带来地价与税收加成
+			}
+			taxIncome += (r.TaxPerTick * mult) / 7
+		}
+		if r.PowerProduced > 0 || r.WaterProduced > 0 || sim.IsRoadAsset(b.AssetID) {
+			upkeep += 3
 		}
 	}
-	a.stats.Treasury += tax
+	bondInterest := a.stats.Budget.BondDebt / 200
+	a.stats.LastTaxIncome = taxIncome
+	a.stats.LastUpkeepExpense = upkeep + bondInterest
+	a.stats.Treasury += taxIncome - a.stats.LastUpkeepExpense
 	a.stats.OnlinePlayers = len(a.sessions)
+
+	// 4. 人口里程碑新闻事件
+	if a.stats.Population >= 500 && !a.milestonePop500 {
+		a.milestonePop500 = true
+		a.publishNews("云间新镇初成！", fmt.Sprintf("《%s》常住人口突破 500 人，坊市渐兴！", a.name), "illustration-worldnews")
+	}
+	if a.stats.Population >= 1000 && !a.milestonePop1000 {
+		a.milestonePop1000 = true
+		a.publishNews("千人仙城庆典", fmt.Sprintf("《%s》人口突破 1,000 人大关，跻身九州名城之列！", a.name), "illustration-401")
+	}
+
 	a.dirty = true
-	if a.stats.ServerTick%5 == 0 {
+	if forced || a.stats.ServerTick%5 == 0 {
 		a.persistIfDirty()
 	}
 	a.broadcast("city_tick", a.stats)
+}
+
+func (a *CityActor) retileNetworkAround(centerID string, matchFn func(string) bool, resolveFn func(int) string) (domain.BuildingInstance, []domain.BuildingInstance) {
+	center := a.buildings[centerID]
+	center.AssetID = a.computeNetworkAssetAt(center.X, center.Y, matchFn, resolveFn)
+	a.buildings[centerID] = center
+	neighbors := a.retileNeighborsOnly(center.X, center.Y, matchFn, resolveFn)
+	return center, neighbors
+}
+
+func (a *CityActor) retileNeighborsOnly(cx, cy int, matchFn func(string) bool, resolveFn func(int) string) []domain.BuildingInstance {
+	var updated []domain.BuildingInstance
+	for _, nb := range sim.Neighbors4(cx, cy) {
+		occ := a.occupancy[nb]
+		if occ == "" {
+			continue
+		}
+		b, ok := a.buildings[occ]
+		if !ok || !matchFn(b.AssetID) {
+			continue
+		}
+		newID := a.computeNetworkAssetAt(b.X, b.Y, matchFn, resolveFn)
+		if newID != b.AssetID {
+			b.AssetID = newID
+			a.buildings[occ] = b
+			updated = append(updated, b)
+		}
+	}
+	return updated
+}
+
+func (a *CityActor) computeNetworkAssetAt(x, y int, matchFn func(string) bool, resolveFn func(int) string) string {
+	mask := 0
+	nbs := sim.Neighbors4(x, y)
+	bits := [4]int{sim.BitL, sim.BitR, sim.BitT, sim.BitB}
+	for i, nb := range nbs {
+		if occ := a.occupancy[nb]; occ != "" {
+			if b, ok := a.buildings[occ]; ok && matchFn(b.AssetID) {
+				mask |= bits[i]
+			}
+		}
+	}
+	return resolveFn(mask)
+}
+
+func (a *CityActor) retilePipesAround(cx, cy int) []domain.UndergroundCell {
+	targets := [][2]int{{cx, cy}}
+	for _, nb := range sim.Neighbors4(cx, cy) {
+		targets = append(targets, nb)
+	}
+	var updated []domain.UndergroundCell
+	bits := [4]int{sim.BitL, sim.BitR, sim.BitT, sim.BitB}
+	for _, pt := range targets {
+		cell, ok := a.underground[pt]
+		if !ok {
+			continue
+		}
+		mask := 0
+		for i, nb := range sim.Neighbors4(pt[0], pt[1]) {
+			if _, has := a.underground[nb]; has {
+				mask |= bits[i]
+			}
+		}
+		cell.AssetID = sim.ResolvePipeAsset(mask)
+		a.underground[pt] = cell
+		updated = append(updated, cell)
+	}
+	return updated
+}
+
+func (a *CityActor) recomputeAllAutoTiles() {
+	for id, b := range a.buildings {
+		if sim.IsRoadAsset(b.AssetID) {
+			b.AssetID = a.computeNetworkAssetAt(b.X, b.Y, sim.IsRoadAsset, sim.ResolveRoadAsset)
+			a.buildings[id] = b
+		} else if sim.IsPowerLineAsset(b.AssetID) {
+			b.AssetID = a.computeNetworkAssetAt(b.X, b.Y, sim.IsPowerLineAsset, sim.ResolvePowerLineAsset)
+			a.buildings[id] = b
+		}
+	}
+	bits := [4]int{sim.BitL, sim.BitR, sim.BitT, sim.BitB}
+	for pt, cell := range a.underground {
+		mask := 0
+		for i, nb := range sim.Neighbors4(pt[0], pt[1]) {
+			if _, has := a.underground[nb]; has {
+				mask |= bits[i]
+			}
+		}
+		cell.AssetID = sim.ResolvePipeAsset(mask)
+		a.underground[pt] = cell
+	}
+}
+
+func (a *CityActor) recomputeUtilitiesAndStats() {
+	util := sim.ComputeUtilities(a.width, a.height, a.terrain, a.buildings, a.occupancy, a.underground)
+	var pop int
+	for _, b := range a.buildings {
+		if r, ok := domain.LookupBuildingRule(b.AssetID, b.W, b.H); ok {
+			if b.Powered {
+				pop += r.PopCapacity
+			} else {
+				pop += r.PopCapacity / 4
+			}
+		}
+	}
+	rciR, rciC, rciI := sim.ComputeRCIDemand(a.buildings, a.stats.Budget, util.PowerProduced, util.PowerDemand)
+
+	a.stats.Population = pop
+	a.stats.PowerProduced = util.PowerProduced
+	a.stats.PowerDemand = util.PowerDemand
+	a.stats.WaterProduced = util.WaterProduced
+	a.stats.WaterDemand = util.WaterDemand
+	a.stats.RciR = rciR
+	a.stats.RciC = rciC
+	a.stats.RciI = rciI
+	a.stats.UnpoweredCount = len(util.UnpoweredCoords)
+	a.stats.WateredTileCount = len(util.WateredCoords)
+	a.stats.UnpoweredCoords = util.UnpoweredCoords
+	a.stats.WateredCoords = util.WateredCoords
+	a.stats.OnlinePlayers = len(a.sessions)
+}
+
+func (a *CityActor) isCoordWatered(coord [2]int) bool {
+	for _, c := range a.stats.WateredCoords {
+		if c.X == coord[0] && c.Y == coord[1] {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *CityActor) isWaterTile(x, y int) bool {
+	if t, ok := a.terrain[[2]int{x, y}]; ok {
+		return t.TerrainID == "xter-10" || strings.HasPrefix(t.TerrainID, "xter-3")
+	}
+	return false
+}
+
+func (a *CityActor) publishNews(headline, body, illustrationID string) {
+	a.seq++
+	ev := domain.NewsEvent{
+		NewsID:         fmt.Sprintf("news_%d_%d", time.Now().UnixMilli(), a.seq),
+		Headline:       headline,
+		Body:           body,
+		IllustrationID: illustrationID,
+		CreatedAtUnix:  time.Now().Unix(),
+	}
+	a.recentNews = append(a.recentNews, ev)
+	if len(a.recentNews) > 10 {
+		a.recentNews = a.recentNews[len(a.recentNews)-10:]
+	}
+	a.broadcast("news_event", ev)
 }
 
 func (a *CityActor) canPlace(gx, gy, w, h int) bool {
@@ -381,7 +932,7 @@ func (a *CityActor) canPlace(gx, gy, w, h int) bool {
 			if x < 0 || y < 0 || x >= a.width || y >= a.height {
 				return false
 			}
-			if t, ok := a.terrain[[2]int{x, y}]; ok && (t.TerrainID == "xter-10" || len(t.TerrainID) >= 6 && t.TerrainID[:6] == "xter-3") {
+			if a.isWaterTile(x, y) {
 				return false
 			}
 			if occ := a.occupancy[[2]int{x, y}]; occ != "" {
@@ -401,23 +952,12 @@ func (a *CityActor) registerBuilding(b domain.BuildingInstance) {
 	}
 }
 
-func (a *CityActor) recomputeCapacityStats() {
-	var pop, pProd, pDem, wProd, wDem int
-	for _, b := range a.buildings {
-		if r, ok := domain.LookupBuildingRule(b.AssetID, b.W, b.H); ok {
-			pop += r.PopCapacity
-			pProd += r.PowerProduced
-			pDem += r.PowerDemand
-			wProd += r.WaterProduced
-			wDem += r.WaterDemand
-		}
+func (a *CityActor) listDisasters() []domain.DisasterInstance {
+	out := make([]domain.DisasterInstance, 0, len(a.disasters))
+	for _, d := range a.disasters {
+		out = append(out, d)
 	}
-	a.stats.Population = pop
-	a.stats.PowerProduced = pProd
-	a.stats.PowerDemand = pDem
-	a.stats.WaterProduced = wProd
-	a.stats.WaterDemand = wDem
-	a.stats.OnlinePlayers = len(a.sessions)
+	return out
 }
 
 func (a *CityActor) buildSummary() domain.CitySummary {
@@ -440,6 +980,14 @@ func (a *CityActor) buildSnapshot() domain.CitySnapshot {
 	for _, t := range a.terrain {
 		terrains = append(terrains, t)
 	}
+	zones := make([]domain.ZoneCell, 0, len(a.zones))
+	for _, z := range a.zones {
+		zones = append(zones, z)
+	}
+	under := make([]domain.UndergroundCell, 0, len(a.underground))
+	for _, u := range a.underground {
+		under = append(under, u)
+	}
 	blds := make([]domain.BuildingInstance, 0, len(a.buildings))
 	for _, b := range a.buildings {
 		blds = append(blds, b)
@@ -453,7 +1001,11 @@ func (a *CityActor) buildSnapshot() domain.CitySnapshot {
 		Height:           a.height,
 		Stats:            a.stats,
 		TerrainOverrides: terrains,
+		Zones:            zones,
+		Underground:      under,
 		Buildings:        blds,
+		Disasters:        a.listDisasters(),
+		RecentNews:       append([]domain.NewsEvent(nil), a.recentNews...),
 	}
 }
 
@@ -521,6 +1073,23 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func absInt(x int) int {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 // CityHub 管理本节点内所有活跃城池 Actor（独立于上游回合制战斗节点）
@@ -629,9 +1198,15 @@ func buildStarterCitySnapshot(cityID, name, ownerID, ownerName string, width, he
 			Treasury:  50000,
 			GameYear:  1950,
 			GameMonth: 1,
+			Budget: domain.BudgetPolicy{
+				TaxResidential:   7,
+				TaxCommercial:    7,
+				TaxIndustrial:    7,
+				FundingServices:  100,
+				FundingTransport: 100,
+			},
 		},
 	}
-	// 城池南侧铺设一条景观运河（xter-10 深水格）
 	riverY := height - 4
 	for x := 0; x < width; x++ {
 		snap.TerrainOverrides = append(snap.TerrainOverrides,
@@ -639,7 +1214,22 @@ func buildStarterCitySnapshot(cityID, name, ownerID, ownerName string, width, he
 			domain.TileCell{X: x, Y: riverY + 1, TerrainID: "xter-10", Elevation: 0},
 		)
 	}
-	// 预置初始道家 Q 版城池中心骨架（全部使用真实美术资源包 ID）
+
+	// 初始规划几块待发育住宅/商业分区（便于演示 RCI 自然成长）
+	snap.Zones = []domain.ZoneCell{
+		{X: 8, Y: 11, ZoneID: "zone-residential-light"},
+		{X: 12, Y: 11, ZoneID: "zone-commercial-light"},
+		{X: 13, Y: 11, ZoneID: "zone-industrial-light"},
+	}
+
+	// 初始地下供水主干管网（从引水坊向主城延伸）
+	for y := 9; y <= riverY-1; y++ {
+		snap.Underground = append(snap.Underground, domain.UndergroundCell{X: 14, Y: y, AssetID: "xund-11"})
+	}
+	for x := 7; x <= 14; x++ {
+		snap.Underground = append(snap.Underground, domain.UndergroundCell{X: x, Y: 9, AssetID: "xund-10"})
+	}
+
 	now := time.Now().Unix()
 	seq := 1
 	add := func(assetID string, x, y, w, h int) {
@@ -656,18 +1246,26 @@ func buildStarterCitySnapshot(cityID, name, ownerID, ownerName string, width, he
 		})
 		seq++
 	}
+	// 主干十字大道（将自动拼接出十字路口）
 	for x := 5; x <= 16; x++ {
 		add("xbld-1d", x, 10, 1, 1)
 	}
-	add("xbld-d0", 9, 6, 3, 3)  // 3x3 府衙
-	add("xbld-f3", 6, 7, 2, 2)  // 2x2 城主府
-	add("xbld-70", 6, 11, 1, 1) // 宅邸
+	for y := 9; y <= 13; y++ {
+		if y != 10 {
+			add("xbld-1e", 10, y, 1, 1)
+		}
+	}
+	add("xbld-d0", 9, 6, 3, 3)       // 3x3 府衙
+	add("xbld-f3", 6, 7, 2, 2)       // 2x2 城主府
+	add("xbld-c8", 14, 7, 1, 1)      // 灵风电厂
+	add("xbld-0e", 13, 7, 1, 1)      // 输电线连通电厂 -> 府衙
+	add("xbld-0e", 12, 7, 1, 1)      // 输电线连通府衙
+	add("xbld-0e", 8, 7, 1, 1)       // 输电线连通府衙 -> 城主府
+	add("xbld-70", 6, 11, 1, 1)      // 住宅（未拉电线跨路，进入即可直观看到断电标记，拉电线即通电！）
 	add("xbld-71", 7, 11, 1, 1)
-	add("xbld-7c", 10, 11, 1, 1) // 商肆
-	add("xbld-7d", 11, 11, 1, 1) // 客栈
-	add("xbld-c8", 14, 7, 1, 1)  // 风电
-	add("xbld-dc", 14, riverY-1, 1, 1)
-	add("xbld-0d", 9, 11, 1, 1) // 游园
-	add("xbld-06", 4, 6, 1, 1)  // 青松
+	add("xbld-7c", 11, 11, 1, 1)     // 商肆
+	add("xbld-dc", 14, riverY-1, 1, 1) // 引水坊
+	add("xbld-0d", 9, 11, 1, 1)      // 游园
+	add("xbld-06", 4, 6, 1, 1)       // 青松
 	return snap
 }

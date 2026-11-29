@@ -53,6 +53,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":      true,
 		"node_id": s.nodeID,
 		"service": "yunjian-city-node",
+		"version": "0.2.0",
 	})
 }
 
@@ -86,7 +87,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		PlayerID:      claims.PlayerID,
 		Nickname:      claims.Nickname,
 		WsURL:         wsURL,
-		ServerVersion: "yunjian-city-node/0.1.0",
+		ServerVersion: "yunjian-city-node/0.2.0",
 	})
 }
 
@@ -165,7 +166,6 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 		Outbound:  make(chan string, 128),
 	}
 
-	// 启动专用写协程：从 Actor 出站队列写入 WebSocket
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
@@ -185,7 +185,6 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 		<-writeDone
 	}()
 
-	// 若 URL Query 已携带 token 和 cityId，直接加入城池
 	if authed && cityID != "" {
 		if ca, ok := s.hub.Get(cityID); ok {
 			joinedCity = ca
@@ -227,7 +226,6 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 				targetID = env.CityID
 			}
 			if joinedCity != nil {
-				// 幂等忽略同城重复 join
 				if targetID == cityID {
 					continue
 				}
@@ -247,6 +245,30 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
 				joinedCity.PlaceBuilding(session, p)
 			}
+		case "place_zone":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.PlaceZonePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.PlaceZone(session, p)
+			}
+		case "place_underground":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.PlaceUndergroundPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.PlaceUnderground(session, p)
+			}
+		case "edit_terrain":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.EditTerrainPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.EditTerrain(session, p)
+			}
 		case "bulldoze":
 			if joinedCity == nil {
 				continue
@@ -254,6 +276,30 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 			var p domain.BulldozePayload
 			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
 				joinedCity.Bulldoze(session, p)
+			}
+		case "set_budget":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.SetBudgetPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.SetBudget(session, p)
+			}
+		case "trigger_disaster":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.TriggerDisasterPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.TriggerDisaster(session, p)
+			}
+		case "dispatch_emergency":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.DispatchEmergencyPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.DispatchEmergency(session, p)
 			}
 		case "chat_send":
 			if joinedCity == nil {

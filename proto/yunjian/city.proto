@@ -5,8 +5,8 @@ package yunjian.city.v1;
 option go_package = "city_node/proto/yunjian/cityv1;cityv1";
 option csharp_namespace = "Yunjian.Proto.CityV1";
 
-// 云间城记独立多人城建节点契约（不依赖上游回合制 battle 服务）
-// 兼容 PC / Android / iOS / WebGL / 微信小游戏（HTTP + WebSocket JSON/Proto 双承载）
+// 云间城记独立多人城建节点契约 V2（完整城建仿真：路网/电网/水网自动拼接、BFS 连通、RCI 成长、预算税率、地下管网、灾害与新闻）
+// 不依赖上游回合制 battle 服务；兼容 PC / Android / iOS / WebGL / 微信小游戏
 
 message LoginRequest {
   string account = 1;
@@ -60,8 +60,21 @@ message CreateCityResponse {
 message TileCell {
   int32 x = 1;
   int32 y = 2;
-  string terrain_id = 3; // 如 xter-00 (平地草), xter-10 (深水)
+  string terrain_id = 3; // xter-00 (平地草) | xter-10 (深水) 等
   int32 elevation = 4;
+}
+
+message ZoneCell {
+  int32 x = 1;
+  int32 y = 2;
+  string zone_id = 3; // zone-residential-light / dense / commercial / industrial 等
+}
+
+message UndergroundCell {
+  int32 x = 1;
+  int32 y = 2;
+  string asset_id = 3; // xund-10..xund-1e (水管) / xund-01..xund-0f (地铁)
+  bool watered = 4;
 }
 
 message BuildingInstance {
@@ -74,6 +87,38 @@ message BuildingInstance {
   string owner_id = 7;
   string owner_name = 8;
   int64 built_at_unix = 9;
+  bool powered = 10;
+  bool watered = 11;
+}
+
+message BudgetPolicy {
+  int32 tax_residential = 1; // 0..20
+  int32 tax_commercial = 2;  // 0..20
+  int32 tax_industrial = 3;  // 0..20
+  int32 funding_services = 4; // 0..100
+  int32 funding_transport = 5; // 0..100
+  int64 bond_debt = 6;
+}
+
+message DisasterInstance {
+  string disaster_id = 1;
+  string kind = 2; // fire | tornado
+  int32 x = 3;
+  int32 y = 4;
+  int32 ttl_ticks = 5;
+}
+
+message NewsEvent {
+  string news_id = 1;
+  string headline = 2;
+  string body = 3;
+  string illustration_id = 4; // illustration-400..411 / illustration-worldnews 等
+  int64 created_at_unix = 5;
+}
+
+message Coord {
+  int32 x = 1;
+  int32 y = 2;
 }
 
 message CityStats {
@@ -87,6 +132,16 @@ message CityStats {
   int32 game_month = 8;
   int32 online_players = 9;
   int64 server_tick = 10;
+  int32 rci_r = 11; // -100..100
+  int32 rci_c = 12;
+  int32 rci_i = 13;
+  int64 last_tax_income = 14;
+  int64 last_upkeep_expense = 15;
+  int32 unpowered_count = 16;
+  int32 watered_tile_count = 17;
+  BudgetPolicy budget = 18;
+  repeated Coord unpowered_coords = 19;
+  repeated Coord watered_coords = 20;
 }
 
 message CitySnapshot {
@@ -98,7 +153,11 @@ message CitySnapshot {
   int32 height = 6;
   CityStats stats = 7;
   repeated TileCell terrain_overrides = 8;
-  repeated BuildingInstance buildings = 9;
+  repeated ZoneCell zones = 9;
+  repeated UndergroundCell underground = 10;
+  repeated BuildingInstance buildings = 11;
+  repeated DisasterInstance disasters = 12;
+  repeated NewsEvent recent_news = 13;
 }
 
 message PlaceBuildingRequest {
@@ -109,7 +168,46 @@ message PlaceBuildingRequest {
   int32 h = 5;
 }
 
+message PlaceZoneRequest {
+  string zone_id = 1;
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message PlaceUndergroundRequest {
+  string kind = 1; // pipe | subway
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message EditTerrainRequest {
+  string action = 1; // raise | lower | water | land
+  int32 x = 2;
+  int32 y = 3;
+}
+
 message BulldozeRequest {
+  int32 x = 1;
+  int32 y = 2;
+  bool underground = 3;
+}
+
+message SetBudgetRequest {
+  int32 tax_residential = 1;
+  int32 tax_commercial = 2;
+  int32 tax_industrial = 3;
+  int32 funding_services = 4;
+  int32 funding_transport = 5;
+  string bond_action = 6; // "" | "issue" | "repay"
+}
+
+message TriggerDisasterRequest {
+  string kind = 1; // fire | tornado
+  int32 x = 2;
+  int32 y = 3;
+}
+
+message DispatchEmergencyRequest {
   int32 x = 1;
   int32 y = 2;
 }
@@ -119,6 +217,15 @@ message BuildingRemovedEvent {
   int32 x = 2;
   int32 y = 3;
   string operator_name = 4;
+}
+
+message BuildingsUpdatedEvent {
+  repeated BuildingInstance updated = 1;
+}
+
+message UndergroundUpdatedEvent {
+  repeated UndergroundCell updated = 1;
+  repeated Coord removed = 2;
 }
 
 message ChatMessage {

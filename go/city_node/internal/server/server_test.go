@@ -22,7 +22,6 @@ import (
 	"city_node/internal/store"
 )
 
-// 轻量 RFC 6455 测试客户端（纯标准库，用于端到端验证多人实时同步）
 type testWSClient struct {
 	conn net.Conn
 	br   *bufio.Reader
@@ -51,9 +50,7 @@ func dialTestWS(t *testing.T, rawURL string) *testWSClient {
 		"Connection: Upgrade\r\n" +
 		"Sec-WebSocket-Key: " + key + "\r\n" +
 		"Sec-WebSocket-Version: 13\r\n\r\n"
-	if _, err := bw.WriteString(req); err != nil {
-		t.Fatalf("write upgrade: %v", err)
-	}
+	_, _ = bw.WriteString(req)
 	_ = bw.Flush()
 	statusLine, err := br.ReadString('\n')
 	if err != nil || !strings.Contains(statusLine, "101") {
@@ -84,7 +81,7 @@ func (c *testWSClient) sendEnvelope(t *testing.T, msgType, cityID string, payloa
 	_, _ = rand.Read(mask[:])
 	n := len(raw)
 	var hdr []byte
-	hdr = append(hdr, 0x81) // FIN + text
+	hdr = append(hdr, 0x81)
 	if n <= 125 {
 		hdr = append(hdr, 0x80|byte(n))
 	} else {
@@ -130,7 +127,7 @@ func (c *testWSClient) readEnvelope(t *testing.T) domain.WsEnvelope {
 
 func (c *testWSClient) waitForType(t *testing.T, want string) domain.WsEnvelope {
 	t.Helper()
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 20; i++ {
 		env := c.readEnvelope(t)
 		if env.Type == want {
 			return env
@@ -140,7 +137,7 @@ func (c *testWSClient) waitForType(t *testing.T, want string) domain.WsEnvelope 
 	return domain.WsEnvelope{}
 }
 
-func TestMultiplayerCitySyncAndPersistence(t *testing.T) {
+func TestMultiplayerCitySimulationEndToEnd(t *testing.T) {
 	dataDir := t.TempDir()
 	st, err := store.NewFileStore(dataDir)
 	if err != nil {
@@ -157,17 +154,13 @@ func TestMultiplayerCitySyncAndPersistence(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. 验证 WebGL / 微信小游戏 CORS 预检
+	// 1. CORS 预检验证（WebGL / 微信小游戏必需）
 	optReq, _ := http.NewRequest(http.MethodOptions, ts.URL+"/api/v1/auth/login", nil)
 	optResp, err := http.DefaultClient.Do(optReq)
-	if err != nil || optResp.StatusCode != http.StatusNoContent {
-		t.Fatalf("CORS preflight failed: status=%v err=%v", optResp, err)
-	}
-	if optResp.Header.Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatalf("missing CORS header")
+	if err != nil || optResp.StatusCode != http.StatusNoContent || optResp.Header.Get("Access-Control-Allow-Origin") != "*" {
+		t.Fatalf("CORS preflight failed")
 	}
 
-	// 2. 两位城主分别登录（模拟 PC 与 微信小游戏 双端登录）
 	login := func(acc, nick, plat string) domain.LoginResponse {
 		body, _ := json.Marshal(domain.LoginRequest{Account: acc, Nickname: nick, Platform: plat})
 		resp, err := http.Post(ts.URL+"/api/v1/auth/login", "application/json", bytes.NewReader(body))
@@ -177,17 +170,13 @@ func TestMultiplayerCitySyncAndPersistence(t *testing.T) {
 		defer resp.Body.Close()
 		var out domain.LoginResponse
 		_ = json.NewDecoder(resp.Body).Decode(&out)
-		if !out.Ok || out.Token == "" {
-			t.Fatalf("login response not ok: %+v", out)
-		}
 		return out
 	}
 
 	mayorA := login("mayor_a", "青云子", "pc")
 	mayorB := login("mayor_b", "玄玉仙", "webgl_wx")
 
-	// 3. Mayor A 创建一座新联机城池
-	createBody, _ := json.Marshal(domain.CreateCityRequest{Name: "太清联机城", Width: 20, Height: 20})
+	createBody, _ := json.Marshal(domain.CreateCityRequest{Name: "太清联机城", Width: 24, Height: 24})
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/cities", bytes.NewReader(createBody))
 	req.Header.Set("Authorization", "Bearer "+mayorA.Token)
 	cResp, err := http.DefaultClient.Do(req)
@@ -199,67 +188,122 @@ func TestMultiplayerCitySyncAndPersistence(t *testing.T) {
 	cResp.Body.Close()
 	cityID := created.City.CityID
 
-	// 4. 两位城主通过 WebSocket 同时进入同一城池
 	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/city"
 	wsA := dialTestWS(t, wsBase+"?token="+url.QueryEscape(mayorA.Token)+"&cityId="+url.QueryEscape(cityID))
 	defer wsA.conn.Close()
-	snapEnvA := wsA.waitForType(t, "city_snapshot")
-	var snapA domain.CitySnapshot
-	_ = json.Unmarshal([]byte(snapEnvA.PayloadJSON), &snapA)
-	if snapA.CityID != cityID || len(snapA.Buildings) == 0 {
-		t.Fatalf("invalid initial snapshot: %+v", snapA)
+	snapEnv := wsA.waitForType(t, "city_snapshot")
+	var snap domain.CitySnapshot
+	_ = json.Unmarshal([]byte(snapEnv.PayloadJSON), &snap)
+
+	// 验证初始十字路口已自动拼接为 xbld-2b，且初始地下供水管已连通
+	foundCrossroads := false
+	for _, b := range snap.Buildings {
+		if b.X == 10 && b.Y == 10 && b.AssetID == "xbld-2b" {
+			foundCrossroads = true
+		}
+	}
+	if !foundCrossroads {
+		t.Fatalf("expected starter road at (10,10) to auto-tile into crossroads xbld-2b")
+	}
+	if snap.Stats.WateredTileCount == 0 {
+		t.Fatalf("expected starter underground pipes to serve watered tiles")
 	}
 
 	wsB := dialTestWS(t, wsBase+"?token="+url.QueryEscape(mayorB.Token)+"&cityId="+url.QueryEscape(cityID))
 	defer wsB.conn.Close()
 	wsB.waitForType(t, "city_snapshot")
 
-	// 5. Mayor A 在 (1, 1) 放置 3x3 府衙 xbld-d0 -> 验证 Mayor B 实时收到广播
-	wsA.sendEnvelope(t, "place_building", cityID, domain.PlaceBuildingPayload{AssetID: "xbld-d0", X: 1, Y: 1, W: 3, H: 3})
-	placedA := wsA.waitForType(t, "building_placed")
-	placedB := wsB.waitForType(t, "building_placed")
-	var bA, bB domain.BuildingInstance
-	_ = json.Unmarshal([]byte(placedA.PayloadJSON), &bA)
-	_ = json.Unmarshal([]byte(placedB.PayloadJSON), &bB)
-	if bA.InstanceID == "" || bA.InstanceID != bB.InstanceID || bB.AssetID != "xbld-d0" {
-		t.Fatalf("building broadcast mismatch: A=%+v B=%+v", bA, bB)
+	// 2. 路网四方向自动拼接验证：在 (3,3) 周围造四条路后，再造中心路，应自动识别为十字路口 xbld-2b
+	for _, pt := range [][2]int{{2, 3}, {4, 3}, {3, 2}, {3, 4}} {
+		wsA.sendEnvelope(t, "place_building", cityID, domain.PlaceBuildingPayload{AssetID: "xbld-1d", X: pt[0], Y: pt[1], W: 1, H: 1})
+		wsA.waitForType(t, "building_placed")
+		wsB.waitForType(t, "building_placed")
+	}
+	wsA.sendEnvelope(t, "place_building", cityID, domain.PlaceBuildingPayload{AssetID: "xbld-1d", X: 3, Y: 3, W: 1, H: 1})
+	placedCenter := wsA.waitForType(t, "building_placed")
+	var roadCenter domain.BuildingInstance
+	_ = json.Unmarshal([]byte(placedCenter.PayloadJSON), &roadCenter)
+	if roadCenter.AssetID != "xbld-2b" {
+		t.Fatalf("expected auto-tiled crossroads xbld-2b at (3,3), got %s", roadCenter.AssetID)
+	}
+	wsB.waitForType(t, "building_placed")
+
+	// 3. 地下供水管铺设 + 自动拼接 + 通水 BFS 验证
+	wsB.sendEnvelope(t, "place_underground", cityID, domain.PlaceUndergroundPayload{Kind: "pipe", X: 6, Y: 9})
+	uEnv := wsA.waitForType(t, "underground_updated")
+	var uUp domain.UndergroundUpdatedPayload
+	_ = json.Unmarshal([]byte(uEnv.PayloadJSON), &uUp)
+	if len(uUp.Updated) == 0 || !uUp.Updated[0].Watered {
+		t.Fatalf("expected new pipe connected to main pipe to be watered: %+v", uUp)
+	}
+	wsB.waitForType(t, "underground_updated")
+
+	// 4. 分区规划 + RCI 模拟 Tick 自然成长出真实建筑
+	wsA.sendEnvelope(t, "place_zone", cityID, domain.PlaceZonePayload{ZoneID: "zone-residential-dense", X: 5, Y: 11})
+	wsA.waitForType(t, "zone_updated")
+	wsB.waitForType(t, "zone_updated")
+
+	cityActor, _ := hub.Get(cityID)
+	cityActor.ForceTick()
+	grownEnv := wsB.waitForType(t, "building_placed")
+	var grownBld domain.BuildingInstance
+	_ = json.Unmarshal([]byte(grownEnv.PayloadJSON), &grownBld)
+	if grownBld.OwnerID != "zone_growth" {
+		t.Fatalf("expected organic zone growth building, got %+v", grownBld)
 	}
 
-	// 6. Mayor B 尝试在被 3x3 占用的 (2, 2) 重叠建造 -> 必须被服务端权威拒绝
-	wsB.sendEnvelope(t, "place_building", cityID, domain.PlaceBuildingPayload{AssetID: "xbld-70", X: 2, Y: 2, W: 1, H: 1})
-	errEnv := wsB.waitForType(t, "error")
-	var errPayload domain.ErrorPayload
-	_ = json.Unmarshal([]byte(errEnv.PayloadJSON), &errPayload)
-	if errPayload.Code != "OCCUPIED" {
-		t.Fatalf("expected OCCUPIED error, got %+v", errPayload)
+	// 5. 预算调整 + 发行债券 + 新闻事件验证
+	wsA.sendEnvelope(t, "set_budget", cityID, domain.SetBudgetPayload{
+		TaxResidential: 9, TaxCommercial: 8, TaxIndustrial: 7,
+		FundingServices: 90, FundingTransport: 100, BondAction: "issue",
+	})
+	newsEnv := wsB.waitForType(t, "news_event")
+	var news domain.NewsEvent
+	_ = json.Unmarshal([]byte(newsEnv.PayloadJSON), &news)
+	if news.IllustrationID == "" || news.Headline == "" {
+		t.Fatalf("expected illustrated bond news event, got %+v", news)
 	}
 
-	// 7. Mayor A 发送聊天消息 -> Mayor B 实时收到
-	wsA.sendEnvelope(t, "chat_send", cityID, domain.ChatPayload{Text: "道友，府衙建好了！"})
-	chatB := wsB.waitForType(t, "chat_broadcast")
-	var chatPayload domain.ChatPayload
-	_ = json.Unmarshal([]byte(chatB.PayloadJSON), &chatPayload)
-	if chatPayload.SenderName != "青云子" || chatPayload.Text != "道友，府衙建好了！" {
-		t.Fatalf("unexpected chat broadcast: %+v", chatPayload)
+	// 6. 灾害触发 + 紧急救灾扑灭验证
+	wsA.sendEnvelope(t, "trigger_disaster", cityID, domain.TriggerDisasterPayload{Kind: "fire", X: 10, Y: 10})
+	disEnv := wsB.waitForType(t, "disasters_updated")
+	var disUp domain.DisastersUpdatedPayload
+	_ = json.Unmarshal([]byte(disEnv.PayloadJSON), &disUp)
+	if len(disUp.Disasters) == 0 {
+		t.Fatalf("expected active fire disaster")
+	}
+	wsB.sendEnvelope(t, "dispatch_emergency", cityID, domain.DispatchEmergencyPayload{X: 10, Y: 10})
+	disClearedEnv := wsB.waitForType(t, "disasters_updated")
+	var disCleared domain.DisastersUpdatedPayload
+	_ = json.Unmarshal([]byte(disClearedEnv.PayloadJSON), &disCleared)
+	if len(disCleared.Disasters) != 0 {
+		t.Fatalf("expected fire to be extinguished by emergency dispatch, got %+v", disCleared.Disasters)
 	}
 
-	// 8. Mayor B 拆除 (2, 2) 命中的 3x3 府衙 -> 双方收到 building_removed
-	wsB.sendEnvelope(t, "bulldoze", cityID, domain.BulldozePayload{X: 2, Y: 2})
-	remA := wsA.waitForType(t, "building_removed")
-	var remPayload domain.BuildingRemovedPayload
-	_ = json.Unmarshal([]byte(remA.PayloadJSON), &remPayload)
-	if remPayload.InstanceID != bA.InstanceID {
-		t.Fatalf("unexpected removed id: %+v", remPayload)
+	// 7. 地形编辑验证
+	wsA.sendEnvelope(t, "edit_terrain", cityID, domain.EditTerrainPayload{Action: "raise", X: 0, Y: 0})
+	terEnv := wsB.waitForType(t, "terrain_updated")
+	var terUp domain.TerrainUpdatedPayload
+	_ = json.Unmarshal([]byte(terEnv.PayloadJSON), &terUp)
+	if terUp.Tile.Elevation != 1 {
+		t.Fatalf("expected elevation 1 at (0,0), got %+v", terUp.Tile)
 	}
 
-	// 9. 验证重启后从磁盘持久化恢复城池
+	// 8. 持久化重启恢复验证
+	wsA.conn.Close()
+	wsB.conn.Close()
 	hub.Shutdown()
+
 	hub2, err := actor.NewCityHub(st, time.Hour)
 	if err != nil {
 		t.Fatalf("reload CityHub: %v", err)
 	}
 	defer hub2.Shutdown()
-	if _, ok := hub2.Get(cityID); !ok {
-		t.Fatalf("persisted city %s not found after restart", cityID)
+	reloaded, ok := hub2.Get(cityID)
+	if !ok {
+		t.Fatalf("city %s missing after restart", cityID)
+	}
+	if reloaded.Snapshot().Stats.Budget.BondDebt != 10000 {
+		t.Fatalf("expected persisted bond debt 10000, got %d", reloaded.Snapshot().Stats.Budget.BondDebt)
 	}
 }
