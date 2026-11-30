@@ -11,12 +11,13 @@ import (
 	"time"
 )
 
-// Claims 会话令牌载荷（纯标准库 HMAC-SHA256 签名，后续可平滑对接上游 login gRPC）
+// Claims 会话令牌载荷（纯标准库 HMAC-SHA256 签名，city_node 与 defense_node 共享验签）
 type Claims struct {
 	PlayerID string `json:"pid"`
 	Account  string `json:"acc"`
 	Nickname string `json:"nick"`
 	Platform string `json:"plat"`
+	AvatarID string `json:"av"`
 	ExpUnix  int64  `json:"exp"`
 }
 
@@ -35,7 +36,22 @@ func NewTokenManager(secret string, ttl time.Duration) *TokenManager {
 	return &TokenManager{secret: []byte(secret), ttl: ttl}
 }
 
+func NormalizeAvatarID(avatarID string, seed byte) string {
+	av := strings.TrimSpace(avatarID)
+	switch av {
+	case "avatar_01", "avatar_02", "avatar_03", "avatar_04",
+		"avatar_05", "avatar_06", "avatar_07", "avatar_08":
+		return av
+	default:
+		return fmt.Sprintf("avatar_%02d", (int(seed)%8)+1)
+	}
+}
+
 func (m *TokenManager) Issue(account, nickname, platform string) (string, Claims, error) {
+	return m.IssueWithAvatar(account, nickname, platform, "")
+}
+
+func (m *TokenManager) IssueWithAvatar(account, nickname, platform, avatarID string) (string, Claims, error) {
 	acc := strings.TrimSpace(account)
 	if acc == "" {
 		return "", Claims{}, errors.New("account is required")
@@ -51,6 +67,7 @@ func (m *TokenManager) Issue(account, nickname, platform string) (string, Claims
 		Account:  acc,
 		Nickname: nick,
 		Platform: platform,
+		AvatarID: NormalizeAvatarID(avatarID, sum[8]),
 		ExpUnix:  time.Now().Add(m.ttl).Unix(),
 	}
 	raw, err := json.Marshal(claims)
@@ -85,7 +102,21 @@ func (m *TokenManager) Verify(token string) (Claims, error) {
 	if c.PlayerID == "" {
 		return Claims{}, errors.New("missing player id")
 	}
+	if c.AvatarID == "" {
+		c.AvatarID = "avatar_01"
+	}
 	return c, nil
+}
+
+// SignMessage 为跨服务内部回调（如 defense_node -> city_node 结算）生成 HMAC-SHA256 签名
+func (m *TokenManager) SignMessage(message string) string {
+	return m.sign(message)
+}
+
+// VerifyMessage 校验跨服务 HMAC-SHA256 签名
+func (m *TokenManager) VerifyMessage(message, sig string) bool {
+	expected := m.sign(message)
+	return hmac.Equal([]byte(sig), []byte(expected))
 }
 
 func (m *TokenManager) sign(payload string) string {

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -213,6 +214,10 @@ func TestMultiplayerCitySimulationEndToEnd(t *testing.T) {
 	defer wsB.conn.Close()
 	wsB.waitForType(t, "city_snapshot")
 
+	// 开启开放共建以便演示双人协同铺管建城（默认访客拦截逻辑在 TestRegionWorldPermissionsTradeAidAndDefenseSettle 专项验证）
+	wsA.sendEnvelope(t, "set_open_build", cityID, domain.SetOpenBuildPayload{OpenBuild: true})
+	wsB.waitForType(t, "roster_updated")
+
 	// 2. 路网四方向自动拼接验证：在 (3,3) 周围造四条路后，再造中心路，应自动识别为十字路口 xbld-2b
 	for _, pt := range [][2]int{{2, 3}, {4, 3}, {3, 2}, {3, 4}} {
 		wsA.sendEnvelope(t, "place_building", cityID, domain.PlaceBuildingPayload{AssetID: "xbld-1d", X: pt[0], Y: pt[1], W: 1, H: 1})
@@ -305,5 +310,160 @@ func TestMultiplayerCitySimulationEndToEnd(t *testing.T) {
 	}
 	if reloaded.Snapshot().Stats.Budget.BondDebt != 10000 {
 		t.Fatalf("expected persisted bond debt 10000, got %d", reloaded.Snapshot().Stats.Budget.BondDebt)
+	}
+}
+
+func TestRegionWorldPermissionsTradeAidAndDefenseSettle(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub, err := actor.NewCityHub(st, time.Hour)
+	if err != nil {
+		t.Fatalf("NewCityHub: %v", err)
+	}
+	defer hub.Shutdown()
+
+	tokens := auth.NewTokenManager("test-secret", time.Hour)
+	srv := NewServer("test-city-node", "", tokens, hub)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	httpPost := func(path, bearer string, body any, out any) int {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		if out != nil {
+			_ = json.NewDecoder(resp.Body).Decode(out)
+		}
+		return resp.StatusCode
+	}
+
+	var loginA, loginB domain.LoginResponse
+	httpPost("/api/v1/auth/login", "", domain.LoginRequest{Account: "ownerA", Nickname: "孙权城主", Platform: "pc", AvatarID: "avatar_01"}, &loginA)
+	httpPost("/api/v1/auth/login", "", domain.LoginRequest{Account: "guestB", Nickname: "诸葛访客", Platform: "webgl_wx", AvatarID: "avatar_03"}, &loginB)
+	if !loginA.Ok || !loginB.Ok || loginA.AvatarID != "avatar_01" || loginB.AvatarID != "avatar_03" {
+		t.Fatalf("unexpected login responses: %+v %+v", loginA, loginB)
+	}
+
+	var cityA, cityB domain.CreateCityResponse
+	httpPost("/api/v1/cities", loginA.Token, domain.CreateCityRequest{Name: "建业仙城", Width: 24, Height: 24}, &cityA)
+	httpPost("/api/v1/cities", loginB.Token, domain.CreateCityRequest{Name: "卧龙仙城", Width: 24, Height: 24}, &cityB)
+	if !cityA.Ok || !cityB.Ok {
+		t.Fatalf("create cities failed: %+v %+v", cityA, cityB)
+	}
+
+	// 1. 访客防拆权限验证：guestB 默认进入建业仙城为 visitor，拆除/建造应被拒
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/city"
+	wsA := dialTestWS(t, wsURL+"?token="+url.QueryEscape(loginA.Token)+"&cityId="+url.QueryEscape(cityA.City.CityID))
+	defer wsA.conn.Close()
+	wsA.waitForType(t, "city_snapshot")
+
+	wsB := dialTestWS(t, wsURL+"?token="+url.QueryEscape(loginB.Token)+"&cityId="+url.QueryEscape(cityA.City.CityID))
+	defer wsB.conn.Close()
+	wsB.waitForType(t, "city_snapshot")
+
+	wsB.sendEnvelope(t, "bulldoze", cityA.City.CityID, domain.BulldozePayload{X: 10, Y: 10})
+	errEnv := wsB.waitForType(t, "error")
+	var ep domain.ErrorPayload
+	_ = json.Unmarshal([]byte(errEnv.PayloadJSON), &ep)
+	if ep.Code != "FORBIDDEN_VISITOR" {
+		t.Fatalf("expected FORBIDDEN_VISITOR when visitor bulldozes, got %+v", ep)
+	}
+
+	// 主城主授权 guestB 为 builder 后即可建造
+	wsA.sendEnvelope(t, "set_member_role", cityA.City.CityID, domain.SetMemberRolePayload{TargetPlayerID: loginB.PlayerID, Role: "builder"})
+	wsB.waitForType(t, "roster_updated")
+	wsB.sendEnvelope(t, "place_building", cityA.City.CityID, domain.PlaceBuildingPayload{AssetID: "xbld-06", X: 2, Y: 2, W: 1, H: 1})
+	wsA.waitForType(t, "building_placed")
+
+	// 2. 光标联机广播验证
+	wsB.sendEnvelope(t, "cursor_move", cityA.City.CityID, domain.CursorMovePayload{X: 7, Y: 8})
+	curEnv := wsA.waitForType(t, "cursor_moved")
+	var cur domain.CursorMovePayload
+	_ = json.Unmarshal([]byte(curEnv.PayloadJSON), &cur)
+	if cur.X != 7 || cur.Y != 8 || cur.AvatarID != "avatar_03" {
+		t.Fatalf("unexpected cursor_moved payload: %+v", cur)
+	}
+
+	// 3. 跨城商贸挂单托管 & 成交验证
+	var createOrd domain.TradeOrderResponse
+	httpPost("/api/v1/world/orders", loginA.Token, domain.CreateTradeOrderRequest{
+		SellerCityID: cityA.City.CityID,
+		ResourceType: "power",
+		Amount:       100,
+		PriceSilver:  1200,
+	}, &createOrd)
+	if !createOrd.Ok || createOrd.Order == nil {
+		t.Fatalf("create trade order failed: %+v", createOrd)
+	}
+	var acceptOrd domain.TradeOrderResponse
+	httpPost("/api/v1/world/orders/accept", loginB.Token, domain.AcceptTradeOrderRequest{
+		OrderID:     createOrd.Order.OrderID,
+		BuyerCityID: cityB.City.CityID,
+	}, &acceptOrd)
+	if !acceptOrd.Ok || acceptOrd.Order.Status != "filled" {
+		t.Fatalf("accept trade order failed: %+v", acceptOrd)
+	}
+
+	// 4. 邻城灾情驰援验证
+	wsA.sendEnvelope(t, "trigger_disaster", cityA.City.CityID, domain.TriggerDisasterPayload{Kind: "fire", X: 9, Y: 9})
+	wsA.waitForType(t, "disasters_updated")
+	var aidResp domain.NeighborAidResponse
+	httpPost("/api/v1/world/aid", loginB.Token, domain.NeighborAidRequest{
+		FromCityID:   cityB.City.CityID,
+		TargetCityID: cityA.City.CityID,
+		SilverGift:   1000,
+	}, &aidResp)
+	if !aidResp.Ok || aidResp.ExtinguishedCount != 1 || aidResp.HonorGranted <= 0 {
+		t.Fatalf("neighbor aid failed: %+v", aidResp)
+	}
+
+	// 5. 独立战斗服 HMAC 幂等结算验证（含非法签名拒绝 + 重复提交去重）
+	settleReq := domain.DefenseSettleRequest{
+		MatchID:      "match_coop_001",
+		CityID:       cityA.City.CityID,
+		Mode:         "coop_wave",
+		Victory:      true,
+		WavesCleared: 5,
+		RewardSilver: 4500,
+		RewardHonor:  120,
+		Headline:     "建业仙城护城大阵大捷",
+		Signature:    "forged-bad-sig",
+	}
+	var badResp domain.DefenseSettleResponse
+	if code := httpPost("/api/v1/internal/defense-settle", "", settleReq, &badResp); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for forged signature, got %d", code)
+	}
+	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", settleReq.MatchID, settleReq.CityID, settleReq.Mode, settleReq.Victory, settleReq.WavesCleared, settleReq.RewardSilver, settleReq.RewardHonor)
+	settleReq.Signature = tokens.SignMessage(canonical)
+	var okResp1, okResp2 domain.DefenseSettleResponse
+	httpPost("/api/v1/internal/defense-settle", "", settleReq, &okResp1)
+	if !okResp1.Ok || okResp1.Duplicate || okResp1.NewHonor < 120 {
+		t.Fatalf("first valid settlement failed: %+v", okResp1)
+	}
+	httpPost("/api/v1/internal/defense-settle", "", settleReq, &okResp2)
+	if !okResp2.Ok || !okResp2.Duplicate || okResp2.NewBalance != okResp1.NewBalance {
+		t.Fatalf("expected idempotent duplicate settlement, got %+v vs %+v", okResp2, okResp1)
+	}
+
+	// 6. 大区地图与繁荣排行验证
+	resp, err := http.Get(ts.URL + "/api/v1/world/region")
+	if err != nil {
+		t.Fatalf("GET /api/v1/world/region: %v", err)
+	}
+	defer resp.Body.Close()
+	var world domain.RegionWorldResponse
+	_ = json.NewDecoder(resp.Body).Decode(&world)
+	if !world.Ok || len(world.Cities) < 3 || len(world.Rankings) < 3 {
+		t.Fatalf("unexpected region world snapshot: %+v", world)
 	}
 }

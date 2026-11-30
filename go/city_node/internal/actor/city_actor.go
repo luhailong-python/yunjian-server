@@ -18,6 +18,9 @@ type Session struct {
 	SessionID string
 	PlayerID  string
 	Nickname  string
+	AvatarID  string
+	CursorX   int
+	CursorY   int
 	Outbound  chan string
 }
 
@@ -26,7 +29,10 @@ type actorMsg interface {
 }
 
 type msgJoin struct{ session *Session }
-type msgLeave struct{ sessionID string }
+type msgLeave struct {
+	sessionID string
+	done      chan struct{}
+}
 type msgPlace struct {
 	session *Session
 	req     domain.PlaceBuildingPayload
@@ -59,6 +65,52 @@ type msgDispatchEmergency struct {
 	session *Session
 	req     domain.DispatchEmergencyPayload
 }
+type msgSetMemberRole struct {
+	session *Session
+	req     domain.SetMemberRolePayload
+}
+type msgSetOpenBuild struct {
+	session *Session
+	req     domain.SetOpenBuildPayload
+}
+type msgUpdateAvatar struct {
+	session  *Session
+	avatarID string
+}
+type msgCursorMove struct {
+	session *Session
+	x, y    int
+}
+type msgAdjustTreasury struct {
+	delta     int64
+	minAfter  int64
+	bonusType string
+	bonusAmt  int
+	honorAdd  int
+	newsTitle string
+	newsBody  string
+	newsIllus string
+	reply     chan treasuryResult
+}
+type treasuryResult struct {
+	ok         bool
+	errMsg     string
+	newBalance int64
+	newHonor   int
+}
+type msgNeighborAid struct {
+	fromCityName string
+	helperName   string
+	silverGift   int64
+	reply        chan neighborAidResult
+}
+type neighborAidResult struct {
+	extinguished int
+}
+type msgDefenseSettle struct {
+	req   domain.DefenseSettleRequest
+	reply chan domain.DefenseSettleResponse
+}
 type msgForceTick struct{ done chan struct{} }
 type msgChat struct {
 	session *Session
@@ -78,6 +130,13 @@ func (msgBulldoze) isActorMsg()          {}
 func (msgSetBudget) isActorMsg()         {}
 func (msgTriggerDisaster) isActorMsg()   {}
 func (msgDispatchEmergency) isActorMsg() {}
+func (msgSetMemberRole) isActorMsg()     {}
+func (msgSetOpenBuild) isActorMsg()      {}
+func (msgUpdateAvatar) isActorMsg()      {}
+func (msgCursorMove) isActorMsg()        {}
+func (msgAdjustTreasury) isActorMsg()    {}
+func (msgNeighborAid) isActorMsg()       {}
+func (msgDefenseSettle) isActorMsg()     {}
 func (msgForceTick) isActorMsg()         {}
 func (msgChat) isActorMsg()              {}
 func (msgSummary) isActorMsg()           {}
@@ -99,6 +158,10 @@ type CityActor struct {
 	ownerName        string
 	width            int
 	height           int
+	openBuild        bool
+	honor            int
+	mapX             float64
+	mapY             float64
 	stats            domain.CityStats
 	terrain          map[[2]int]domain.TileCell
 	zones            map[[2]int]domain.ZoneCell
@@ -106,6 +169,8 @@ type CityActor struct {
 	buildings        map[string]domain.BuildingInstance
 	occupancy        map[[2]int]string
 	disasters        map[string]domain.DisasterInstance
+	members          map[string]domain.CityMember
+	settledMatches   map[string]bool
 	recentNews       []domain.NewsEvent
 	sessions         map[string]*Session
 	milestonePop500  bool
@@ -134,26 +199,56 @@ func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval tim
 			FundingTransport: 100,
 		}
 	}
+	mapX, mapY := snap.MapX, snap.MapY
+	if mapX <= 0 || mapY <= 0 {
+		mapX, mapY = worldMapSlot(0)
+	}
+	openBuild := snap.OpenBuild
+	if snap.OwnerID == "system" && len(snap.Members) == 0 {
+		openBuild = true
+	}
 	a := &CityActor{
-		cityID:       snap.CityID,
-		inbox:        make(chan actorMsg, 256),
-		stopped:      make(chan struct{}),
-		store:        st,
-		tickInterval: tickInterval,
-		name:         snap.Name,
-		ownerID:      snap.OwnerID,
-		ownerName:    snap.OwnerName,
-		width:        w,
-		height:       h,
-		stats:        snap.Stats,
-		terrain:      make(map[[2]int]domain.TileCell, len(snap.TerrainOverrides)),
-		zones:        make(map[[2]int]domain.ZoneCell, len(snap.Zones)),
-		underground:  make(map[[2]int]domain.UndergroundCell, len(snap.Underground)),
-		buildings:    make(map[string]domain.BuildingInstance, len(snap.Buildings)),
-		occupancy:    make(map[[2]int]string, len(snap.Buildings)*2),
-		disasters:    make(map[string]domain.DisasterInstance, len(snap.Disasters)),
-		recentNews:   append([]domain.NewsEvent(nil), snap.RecentNews...),
-		sessions:     make(map[string]*Session),
+		cityID:         snap.CityID,
+		inbox:          make(chan actorMsg, 256),
+		stopped:        make(chan struct{}),
+		store:          st,
+		tickInterval:   tickInterval,
+		name:           snap.Name,
+		ownerID:        snap.OwnerID,
+		ownerName:      snap.OwnerName,
+		width:          w,
+		height:         h,
+		openBuild:      openBuild,
+		honor:          snap.Honor,
+		mapX:           mapX,
+		mapY:           mapY,
+		stats:          snap.Stats,
+		terrain:        make(map[[2]int]domain.TileCell, len(snap.TerrainOverrides)),
+		zones:          make(map[[2]int]domain.ZoneCell, len(snap.Zones)),
+		underground:    make(map[[2]int]domain.UndergroundCell, len(snap.Underground)),
+		buildings:      make(map[string]domain.BuildingInstance, len(snap.Buildings)),
+		occupancy:      make(map[[2]int]string, len(snap.Buildings)*2),
+		disasters:      make(map[string]domain.DisasterInstance, len(snap.Disasters)),
+		members:        make(map[string]domain.CityMember, len(snap.Members)+1),
+		settledMatches: make(map[string]bool, len(snap.SettledMatches)),
+		recentNews:     append([]domain.NewsEvent(nil), snap.RecentNews...),
+		sessions:       make(map[string]*Session),
+	}
+	if snap.OwnerID != "" && snap.OwnerID != "system" {
+		a.members[snap.OwnerID] = domain.CityMember{
+			PlayerID: snap.OwnerID,
+			Nickname: snap.OwnerName,
+			Role:     "owner",
+			AvatarID: "avatar_01",
+		}
+	}
+	for _, m := range snap.Members {
+		if m.PlayerID != "" {
+			a.members[m.PlayerID] = m
+		}
+	}
+	for _, mid := range snap.SettledMatches {
+		a.settledMatches[mid] = true
 	}
 	for _, t := range snap.TerrainOverrides {
 		a.terrain[[2]int{t.X, t.Y}] = t
@@ -185,8 +280,16 @@ func (a *CityActor) send(msg actorMsg) bool {
 	}
 }
 
-func (a *CityActor) Join(s *Session)                                       { a.send(msgJoin{session: s}) }
-func (a *CityActor) Leave(sessionID string)                                { a.send(msgLeave{sessionID: sessionID}) }
+func (a *CityActor) Join(s *Session) { a.send(msgJoin{session: s}) }
+func (a *CityActor) Leave(sessionID string) {
+	done := make(chan struct{})
+	if a.send(msgLeave{sessionID: sessionID, done: done}) {
+		select {
+		case <-done:
+		case <-a.stopped:
+		}
+	}
+}
 func (a *CityActor) PlaceBuilding(s *Session, r domain.PlaceBuildingPayload) { a.send(msgPlace{session: s, req: r}) }
 func (a *CityActor) PlaceZone(s *Session, r domain.PlaceZonePayload)       { a.send(msgPlaceZone{session: s, req: r}) }
 func (a *CityActor) PlaceUnderground(s *Session, r domain.PlaceUndergroundPayload) {
@@ -201,7 +304,69 @@ func (a *CityActor) TriggerDisaster(s *Session, r domain.TriggerDisasterPayload)
 func (a *CityActor) DispatchEmergency(s *Session, r domain.DispatchEmergencyPayload) {
 	a.send(msgDispatchEmergency{session: s, req: r})
 }
+func (a *CityActor) SetMemberRole(s *Session, r domain.SetMemberRolePayload) {
+	a.send(msgSetMemberRole{session: s, req: r})
+}
+func (a *CityActor) SetOpenBuild(s *Session, r domain.SetOpenBuildPayload) {
+	a.send(msgSetOpenBuild{session: s, req: r})
+}
+func (a *CityActor) UpdateAvatar(s *Session, avatarID string) {
+	a.send(msgUpdateAvatar{session: s, avatarID: avatarID})
+}
+func (a *CityActor) CursorMove(s *Session, x, y int) {
+	a.send(msgCursorMove{session: s, x: x, y: y})
+}
 func (a *CityActor) Chat(s *Session, text string) { a.send(msgChat{session: s, text: text}) }
+
+// AdjustTreasury 供 RegionWorldActor 原子执行跨城交易/驰援的国库划拨与荣誉发放
+func (a *CityActor) AdjustTreasury(delta, minAfter int64, honorAdd int, newsTitle, newsBody, newsIllus string) (bool, string, int64, int) {
+	ch := make(chan treasuryResult, 1)
+	if !a.send(msgAdjustTreasury{
+		delta:     delta,
+		minAfter:  minAfter,
+		honorAdd:  honorAdd,
+		newsTitle: newsTitle,
+		newsBody:  newsBody,
+		newsIllus: newsIllus,
+		reply:     ch,
+	}) {
+		return false, "city offline", 0, 0
+	}
+	select {
+	case r := <-ch:
+		return r.ok, r.errMsg, r.newBalance, r.newHonor
+	case <-a.stopped:
+		return false, "city stopped", 0, 0
+	}
+}
+
+// ApplyNeighborAid 供 RegionWorldActor 触发邻城灾情驰援（扑灭本城灾害并接收赈济银两）
+func (a *CityActor) ApplyNeighborAid(fromCityName, helperName string, silverGift int64) int {
+	ch := make(chan neighborAidResult, 1)
+	if !a.send(msgNeighborAid{fromCityName: fromCityName, helperName: helperName, silverGift: silverGift, reply: ch}) {
+		return 0
+	}
+	select {
+	case r := <-ch:
+		return r.extinguished
+	case <-a.stopped:
+		return 0
+	}
+}
+
+// ApplyDefenseSettlement 供独立战斗服 defense_node 幂等回调战果与奖励
+func (a *CityActor) ApplyDefenseSettlement(req domain.DefenseSettleRequest) domain.DefenseSettleResponse {
+	ch := make(chan domain.DefenseSettleResponse, 1)
+	if !a.send(msgDefenseSettle{req: req, reply: ch}) {
+		return domain.DefenseSettleResponse{Ok: false, Error: "city offline"}
+	}
+	select {
+	case r := <-ch:
+		return r
+	case <-a.stopped:
+		return domain.DefenseSettleResponse{Ok: false, Error: "city stopped"}
+	}
+}
 
 // ForceTick 供自动化测试确定性推进一次城池模拟 Tick
 func (a *CityActor) ForceTick() {
@@ -265,6 +430,9 @@ func (a *CityActor) loop() {
 				a.handleJoin(m.session)
 			case msgLeave:
 				a.handleLeave(m.sessionID)
+				if m.done != nil {
+					close(m.done)
+				}
 			case msgPlace:
 				a.handlePlace(m.session, m.req)
 			case msgPlaceZone:
@@ -281,6 +449,20 @@ func (a *CityActor) loop() {
 				a.handleTriggerDisaster(m.session, m.req)
 			case msgDispatchEmergency:
 				a.handleDispatchEmergency(m.session, m.req)
+			case msgSetMemberRole:
+				a.handleSetMemberRole(m.session, m.req)
+			case msgSetOpenBuild:
+				a.handleSetOpenBuild(m.session, m.req)
+			case msgUpdateAvatar:
+				a.handleUpdateAvatar(m.session, m.avatarID)
+			case msgCursorMove:
+				a.handleCursorMove(m.session, m.x, m.y)
+			case msgAdjustTreasury:
+				m.reply <- a.handleAdjustTreasury(m)
+			case msgNeighborAid:
+				m.reply <- a.handleNeighborAid(m)
+			case msgDefenseSettle:
+				m.reply <- a.handleDefenseSettle(m.req)
 			case msgForceTick:
 				a.handleTick(true)
 				close(m.done)
@@ -301,16 +483,98 @@ func (a *CityActor) loop() {
 	}
 }
 
+func (a *CityActor) roleOf(playerID string) string {
+	if playerID == "" {
+		return "visitor"
+	}
+	if a.ownerID == playerID {
+		return "owner"
+	}
+	if a.openBuild || a.ownerID == "system" {
+		return "builder"
+	}
+	if m, ok := a.members[playerID]; ok && m.Role != "" {
+		return m.Role
+	}
+	return "visitor"
+}
+
+func (a *CityActor) requireEditor(s *Session) bool {
+	if s == nil {
+		return false
+	}
+	role := a.roleOf(s.PlayerID)
+	if role == "owner" || role == "builder" {
+		return true
+	}
+	a.sendError(s, "FORBIDDEN_VISITOR", "当前为访客只读模式，需主城主授权协理或开启「开放共建」后才可编辑")
+	return false
+}
+
+func (a *CityActor) buildMembersList() []domain.CityMember {
+	out := make([]domain.CityMember, 0, len(a.members))
+	for _, m := range a.members {
+		out = append(out, m)
+	}
+	return out
+}
+
+func (a *CityActor) buildOnlineRoster() []domain.OnlinePlayer {
+	out := make([]domain.OnlinePlayer, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		av := s.AvatarID
+		if av == "" {
+			av = "avatar_01"
+		}
+		out = append(out, domain.OnlinePlayer{
+			PlayerID: s.PlayerID,
+			Nickname: s.Nickname,
+			Role:     a.roleOf(s.PlayerID),
+			AvatarID: av,
+			CursorX:  s.CursorX,
+			CursorY:  s.CursorY,
+		})
+	}
+	return out
+}
+
+func (a *CityActor) broadcastRoster() {
+	a.broadcast("roster_updated", domain.RosterUpdatedPayload{
+		OpenBuild:    a.openBuild,
+		Members:      a.buildMembersList(),
+		OnlineRoster: a.buildOnlineRoster(),
+	})
+}
+
 func (a *CityActor) handleJoin(s *Session) {
+	if s.AvatarID == "" {
+		s.AvatarID = "avatar_01"
+	}
 	a.sessions[s.SessionID] = s
+	if s.PlayerID != "" {
+		if existing, ok := a.members[s.PlayerID]; ok {
+			existing.Nickname = s.Nickname
+			existing.AvatarID = s.AvatarID
+			a.members[s.PlayerID] = existing
+		} else {
+			a.members[s.PlayerID] = domain.CityMember{
+				PlayerID: s.PlayerID,
+				Nickname: s.Nickname,
+				Role:     a.roleOf(s.PlayerID),
+				AvatarID: s.AvatarID,
+			}
+		}
+	}
 	a.stats.OnlinePlayers = len(a.sessions)
 	a.sendTo(s, "city_snapshot", a.buildSnapshot())
 	a.broadcast("player_presence", domain.PresencePayload{
 		OnlinePlayers: len(a.sessions),
 		PlayerName:    s.Nickname,
+		AvatarID:      s.AvatarID,
 		Action:        "joined",
 	})
-	log.Printf("city_actor city_id=%s event=player_joined player_id=%s online=%d", a.cityID, s.PlayerID, len(a.sessions))
+	a.broadcastRoster()
+	log.Printf("city_actor city_id=%s event=player_joined player_id=%s role=%s online=%d", a.cityID, s.PlayerID, a.roleOf(s.PlayerID), len(a.sessions))
 }
 
 func (a *CityActor) handleLeave(sessionID string) {
@@ -323,13 +587,18 @@ func (a *CityActor) handleLeave(sessionID string) {
 	a.broadcast("player_presence", domain.PresencePayload{
 		OnlinePlayers: len(a.sessions),
 		PlayerName:    s.Nickname,
+		AvatarID:      s.AvatarID,
 		Action:        "left",
 	})
+	a.broadcastRoster()
 	a.persistIfDirty()
 	log.Printf("city_actor city_id=%s event=player_left player_id=%s online=%d", a.cityID, s.PlayerID, len(a.sessions))
 }
 
 func (a *CityActor) handlePlace(s *Session, req domain.PlaceBuildingPayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	rule, ok := domain.LookupBuildingRule(req.AssetID, req.W, req.H)
 	if !ok {
 		a.sendError(s, "INVALID_ASSET", "unknown building asset id")
@@ -380,6 +649,9 @@ func (a *CityActor) handlePlace(s *Session, req domain.PlaceBuildingPayload) {
 }
 
 func (a *CityActor) handlePlaceZone(s *Session, req domain.PlaceZonePayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
 		a.sendError(s, "OUT_OF_BOUNDS", "zone out of map bounds")
 		return
@@ -408,6 +680,9 @@ func (a *CityActor) handlePlaceZone(s *Session, req domain.PlaceZonePayload) {
 }
 
 func (a *CityActor) handlePlaceUnderground(s *Session, req domain.PlaceUndergroundPayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
 		a.sendError(s, "OUT_OF_BOUNDS", "underground tile out of bounds")
 		return
@@ -439,6 +714,9 @@ func (a *CityActor) handlePlaceUnderground(s *Session, req domain.PlaceUndergrou
 }
 
 func (a *CityActor) handleEditTerrain(s *Session, req domain.EditTerrainPayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	if req.X < 0 || req.Y < 0 || req.X >= a.width || req.Y >= a.height {
 		a.sendError(s, "OUT_OF_BOUNDS", "terrain tile out of bounds")
 		return
@@ -488,6 +766,9 @@ func (a *CityActor) handleEditTerrain(s *Session, req domain.EditTerrainPayload)
 }
 
 func (a *CityActor) handleBulldoze(s *Session, req domain.BulldozePayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	k := [2]int{req.X, req.Y}
 	if req.Underground {
 		if _, ok := a.underground[k]; !ok {
@@ -562,6 +843,9 @@ func (a *CityActor) handleBulldoze(s *Session, req domain.BulldozePayload) {
 }
 
 func (a *CityActor) handleSetBudget(s *Session, req domain.SetBudgetPayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	b := a.stats.Budget
 	b.TaxResidential = clampInt(req.TaxResidential, 0, 20)
 	b.TaxCommercial = clampInt(req.TaxCommercial, 0, 20)
@@ -593,6 +877,9 @@ func (a *CityActor) handleSetBudget(s *Session, req domain.SetBudgetPayload) {
 }
 
 func (a *CityActor) handleTriggerDisaster(s *Session, req domain.TriggerDisasterPayload) {
+	if !a.requireEditor(s) {
+		return
+	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
 	if kind != "fire" && kind != "tornado" {
 		kind = "fire"
@@ -645,9 +932,169 @@ func (a *CityActor) handleChat(s *Session, text string) {
 	a.broadcast("chat_broadcast", domain.ChatPayload{
 		SenderID:   s.PlayerID,
 		SenderName: s.Nickname,
+		AvatarID:   s.AvatarID,
 		Text:       text,
 		SentAtUnix: time.Now().Unix(),
 	})
+}
+
+func (a *CityActor) handleSetMemberRole(s *Session, req domain.SetMemberRolePayload) {
+	if a.ownerID != "system" && a.ownerID != s.PlayerID {
+		a.sendError(s, "FORBIDDEN_OWNER_ONLY", "仅主城主可调整协理权限")
+		return
+	}
+	target := strings.TrimSpace(req.TargetPlayerID)
+	if target == "" || target == a.ownerID {
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role != "builder" && role != "visitor" {
+		a.sendError(s, "INVALID_ROLE", "role must be builder or visitor")
+		return
+	}
+	m, ok := a.members[target]
+	if !ok {
+		m = domain.CityMember{PlayerID: target, Nickname: target, AvatarID: "avatar_01"}
+	}
+	m.Role = role
+	a.members[target] = m
+	a.dirty = true
+	a.persistIfDirty()
+	a.broadcastRoster()
+}
+
+func (a *CityActor) handleSetOpenBuild(s *Session, req domain.SetOpenBuildPayload) {
+	if a.ownerID != "system" && a.ownerID != s.PlayerID {
+		a.sendError(s, "FORBIDDEN_OWNER_ONLY", "仅主城主可切换开放共建开关")
+		return
+	}
+	a.openBuild = req.OpenBuild
+	a.dirty = true
+	a.persistIfDirty()
+	a.broadcastRoster()
+}
+
+func (a *CityActor) handleUpdateAvatar(s *Session, avatarID string) {
+	av := strings.TrimSpace(avatarID)
+	switch av {
+	case "avatar_01", "avatar_02", "avatar_03", "avatar_04",
+		"avatar_05", "avatar_06", "avatar_07", "avatar_08":
+	default:
+		return
+	}
+	s.AvatarID = av
+	if m, ok := a.members[s.PlayerID]; ok {
+		m.AvatarID = av
+		a.members[s.PlayerID] = m
+	}
+	a.dirty = true
+	a.broadcastRoster()
+}
+
+func (a *CityActor) handleCursorMove(s *Session, x, y int) {
+	if x < 0 || y < 0 || x >= a.width || y >= a.height {
+		return
+	}
+	s.CursorX = x
+	s.CursorY = y
+	a.broadcast("cursor_moved", domain.CursorMovePayload{
+		PlayerID: s.PlayerID,
+		Nickname: s.Nickname,
+		AvatarID: s.AvatarID,
+		X:        x,
+		Y:        y,
+	})
+}
+
+func (a *CityActor) handleAdjustTreasury(m msgAdjustTreasury) treasuryResult {
+	after := a.stats.Treasury + m.delta
+	if m.delta < 0 && after < m.minAfter {
+		return treasuryResult{ok: false, errMsg: "国库银两不足", newBalance: a.stats.Treasury, newHonor: a.honor}
+	}
+	a.stats.Treasury = after
+	if m.honorAdd != 0 {
+		a.honor += m.honorAdd
+		if a.honor < 0 {
+			a.honor = 0
+		}
+	}
+	a.dirty = true
+	a.persistIfDirty()
+	if m.newsTitle != "" {
+		illus := m.newsIllus
+		if illus == "" {
+			illus = "illustration-worldnews"
+		}
+		a.publishNews(m.newsTitle, m.newsBody, illus)
+	}
+	a.broadcast("city_tick", a.stats)
+	return treasuryResult{ok: true, newBalance: a.stats.Treasury, newHonor: a.honor}
+}
+
+func (a *CityActor) handleNeighborAid(m msgNeighborAid) neighborAidResult {
+	extinguished := len(a.disasters)
+	if extinguished > 0 {
+		a.disasters = make(map[string]domain.DisasterInstance)
+		a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
+	}
+	if m.silverGift > 0 {
+		a.stats.Treasury += m.silverGift
+	}
+	a.dirty = true
+	a.persistIfDirty()
+	a.publishNews(
+		"邻城千里驰援",
+		fmt.Sprintf("邻城【%s】城主 %s 派遣援军驰援，扑灭 %d 处灾情并援助银两 %d 两！", m.fromCityName, m.helperName, extinguished, m.silverGift),
+		"illustration-recovery",
+	)
+	a.broadcast("city_tick", a.stats)
+	return neighborAidResult{extinguished: extinguished}
+}
+
+func (a *CityActor) handleDefenseSettle(req domain.DefenseSettleRequest) domain.DefenseSettleResponse {
+	if req.MatchID == "" {
+		return domain.DefenseSettleResponse{Ok: false, Error: "missing matchId"}
+	}
+	if a.settledMatches[req.MatchID] {
+		return domain.DefenseSettleResponse{
+			Ok:         true,
+			Duplicate:  true,
+			NewHonor:   a.honor,
+			NewBalance: a.stats.Treasury,
+		}
+	}
+	a.settledMatches[req.MatchID] = true
+	if req.RewardSilver > 0 {
+		a.stats.Treasury += req.RewardSilver
+	}
+	if req.RewardHonor > 0 {
+		a.honor += req.RewardHonor
+	}
+	headline := req.Headline
+	if headline == "" {
+		if req.Victory {
+			headline = "护城大阵大捷"
+		} else {
+			headline = "城防演武战报"
+		}
+	}
+	illus := "illustration-recovery"
+	if !req.Victory {
+		illus = "illustration-404"
+	}
+	a.publishNews(
+		headline,
+		fmt.Sprintf("战局（%s）结束，击退 %d 波攻势，国库获赏 %d 两，城池荣誉 +%d。", req.Mode, req.WavesCleared, req.RewardSilver, req.RewardHonor),
+		illus,
+	)
+	a.dirty = true
+	a.persistIfDirty()
+	a.broadcast("city_tick", a.stats)
+	return domain.DefenseSettleResponse{
+		Ok:         true,
+		NewHonor:   a.honor,
+		NewBalance: a.stats.Treasury,
+	}
 }
 
 func (a *CityActor) handleTick(forced bool) {
@@ -960,18 +1407,49 @@ func (a *CityActor) listDisasters() []domain.DisasterInstance {
 	return out
 }
 
+func computeProsperityTier(pop, buildings, honor int) int {
+	score := pop + buildings*12 + honor*5
+	switch {
+	case score >= 1400:
+		return 4
+	case score >= 700:
+		return 3
+	case score >= 280:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func worldMapSlot(idx int) (float64, float64) {
+	slots := [][2]float64{
+		{0.50, 0.52}, {0.26, 0.64}, {0.74, 0.62}, {0.34, 0.34},
+		{0.68, 0.35}, {0.18, 0.42}, {0.82, 0.44}, {0.48, 0.76},
+		{0.52, 0.24}, {0.22, 0.78}, {0.78, 0.76}, {0.20, 0.22},
+		{0.80, 0.22}, {0.38, 0.60}, {0.62, 0.58}, {0.42, 0.44},
+	}
+	s := slots[idx%len(slots)]
+	return s[0], s[1]
+}
+
 func (a *CityActor) buildSummary() domain.CitySummary {
 	return domain.CitySummary{
-		CityID:        a.cityID,
-		Name:          a.name,
-		OwnerID:       a.ownerID,
-		OwnerName:     a.ownerName,
-		Width:         a.width,
-		Height:        a.height,
-		Population:    a.stats.Population,
-		Treasury:      a.stats.Treasury,
-		OnlinePlayers: len(a.sessions),
-		BuildingCount: len(a.buildings),
+		CityID:         a.cityID,
+		Name:           a.name,
+		OwnerID:        a.ownerID,
+		OwnerName:      a.ownerName,
+		Width:          a.width,
+		Height:         a.height,
+		Population:     a.stats.Population,
+		Treasury:       a.stats.Treasury,
+		OnlinePlayers:  len(a.sessions),
+		BuildingCount:  len(a.buildings),
+		MapX:           a.mapX,
+		MapY:           a.mapY,
+		ProsperityTier: computeProsperityTier(a.stats.Population, len(a.buildings), a.honor),
+		Honor:          a.honor,
+		HasDisaster:    len(a.disasters) > 0,
+		OpenBuild:      a.openBuild,
 	}
 }
 
@@ -992,6 +1470,10 @@ func (a *CityActor) buildSnapshot() domain.CitySnapshot {
 	for _, b := range a.buildings {
 		blds = append(blds, b)
 	}
+	settled := make([]string, 0, len(a.settledMatches))
+	for mid := range a.settledMatches {
+		settled = append(settled, mid)
+	}
 	return domain.CitySnapshot{
 		CityID:           a.cityID,
 		Name:             a.name,
@@ -1006,6 +1488,13 @@ func (a *CityActor) buildSnapshot() domain.CitySnapshot {
 		Buildings:        blds,
 		Disasters:        a.listDisasters(),
 		RecentNews:       append([]domain.NewsEvent(nil), a.recentNews...),
+		OpenBuild:        a.openBuild,
+		Members:          a.buildMembersList(),
+		OnlineRoster:     a.buildOnlineRoster(),
+		Honor:            a.honor,
+		MapX:             a.mapX,
+		MapY:             a.mapY,
+		SettledMatches:   settled,
 	}
 }
 
@@ -1092,10 +1581,11 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// CityHub 管理本节点内所有活跃城池 Actor（独立于上游回合制战斗节点）
+// CityHub 管理本节点内所有活跃城池 Actor 与全大区协调 Actor（独立于上游回合制战斗节点）
 type CityHub struct {
 	mu           sync.RWMutex
 	actors       map[string]*CityActor
+	region       *RegionWorldActor
 	store        store.CityStore
 	tickInterval time.Duration
 	seq          int64
@@ -1119,7 +1609,12 @@ func NewCityHub(st store.CityStore, tickInterval time.Duration) (*CityHub, error
 	if len(h.actors) == 0 {
 		h.seedDefaultCity()
 	}
+	h.region = NewRegionWorldActor(h)
 	return h, nil
+}
+
+func (h *CityHub) Region() *RegionWorldActor {
+	return h.region
 }
 
 func (h *CityHub) seedDefaultCity() {
@@ -1164,6 +1659,9 @@ func (h *CityHub) CreateCity(name, ownerID, ownerName string, width, height int)
 		height = 24
 	}
 	snap := buildStarterCitySnapshot(cid, name, ownerID, ownerName, width, height)
+	mx, my := worldMapSlot(len(h.actors))
+	snap.MapX = mx
+	snap.MapY = my
 	a := NewCityActor(snap, h.store, h.tickInterval)
 	h.actors[cid] = a
 	h.mu.Unlock()
@@ -1175,6 +1673,9 @@ func (h *CityHub) CreateCity(name, ownerID, ownerName string, width, height int)
 }
 
 func (h *CityHub) Shutdown() {
+	if h.region != nil {
+		h.region.Stop()
+	}
 	h.mu.RLock()
 	actors := make([]*CityActor, 0, len(h.actors))
 	for _, a := range h.actors {

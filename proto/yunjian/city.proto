@@ -12,6 +12,7 @@ message LoginRequest {
   string account = 1;
   string nickname = 2;
   string platform = 3; // pc | android | ios | webgl_wx
+  string avatar_id = 4; // avatar_01 .. avatar_08
 }
 
 message LoginResponse {
@@ -22,6 +23,8 @@ message LoginResponse {
   string nickname = 5;
   string ws_url = 6;
   string server_version = 7;
+  string avatar_id = 8;
+  string defense_url = 9;
 }
 
 message CitySummary {
@@ -35,6 +38,12 @@ message CitySummary {
   int64 treasury = 8;
   int32 online_players = 9;
   int32 building_count = 10;
+  float map_x = 11;
+  float map_y = 12;
+  int32 prosperity_tier = 13; // 1..4 对应 city_pin_lv1..lv4
+  int32 honor = 14;
+  bool has_disaster = 15;
+  bool open_build = 16;
 }
 
 message ListCitiesRequest {}
@@ -144,6 +153,22 @@ message CityStats {
   repeated Coord watered_coords = 20;
 }
 
+message CityMember {
+  string player_id = 1;
+  string nickname = 2;
+  string role = 3; // owner | builder | visitor
+  string avatar_id = 4;
+}
+
+message OnlinePlayer {
+  string player_id = 1;
+  string nickname = 2;
+  string role = 3;
+  string avatar_id = 4;
+  int32 cursor_x = 5;
+  int32 cursor_y = 6;
+}
+
 message CitySnapshot {
   string city_id = 1;
   string name = 2;
@@ -158,6 +183,12 @@ message CitySnapshot {
   repeated BuildingInstance buildings = 11;
   repeated DisasterInstance disasters = 12;
   repeated NewsEvent recent_news = 13;
+  bool open_build = 14;
+  repeated CityMember members = 15;
+  repeated OnlinePlayer online_roster = 16;
+  int32 honor = 17;
+  float map_x = 18;
+  float map_y = 19;
 }
 
 message PlaceBuildingRequest {
@@ -239,6 +270,54 @@ message PresenceEvent {
   int32 online_players = 1;
   string player_name = 2;
   string action = 3; // joined | left
+}
+
+message SetMemberRoleRequest {
+  string target_player_id = 1;
+  string role = 2; // builder | visitor
+}
+
+message SetOpenBuildRequest {
+  bool open_build = 1;
+}
+
+message CursorMoveEvent {
+  string player_id = 1;
+  string nickname = 2;
+  string avatar_id = 3;
+  int32 x = 4;
+  int32 y = 5;
+}
+
+message TradeOrder {
+  string order_id = 1;
+  string seller_city_id = 2;
+  string seller_city_name = 3;
+  string seller_player_id = 4;
+  string seller_name = 5;
+  string resource_type = 6; // power | water | silver_pack
+  int32 amount = 7;
+  int64 price_silver = 8;
+  string status = 9; // open | filled | cancelled
+  int64 created_at_unix = 10;
+}
+
+message NeighborAidRequest {
+  string from_city_id = 1;
+  string target_city_id = 2;
+  int64 silver_gift = 3;
+}
+
+message DefenseSettleRequest {
+  string match_id = 1;
+  string city_id = 2;
+  string mode = 3; // coop_wave | pvp_duel
+  bool victory = 4;
+  int32 waves_cleared = 5;
+  int64 reward_silver = 6;
+  int32 reward_honor = 7;
+  string headline = 8;
+  string signature = 9;
 }
 
 message RealtimeEnvelope {

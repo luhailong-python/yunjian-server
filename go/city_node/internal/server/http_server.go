@@ -16,24 +16,32 @@ import (
 
 // Server 提供跨平台 HTTP API + RFC 6455 WebSocket 接入（兼容 PC/Android/iOS/WebGL/微信小游戏）
 type Server struct {
-	nodeID      string
-	publicWsURL string
-	tokens      *auth.TokenManager
-	hub         *actor.CityHub
-	mux         *http.ServeMux
-	sessionSeq  atomic.Int64
+	nodeID        string
+	publicWsURL   string
+	defenseBaseURL string
+	tokens        *auth.TokenManager
+	hub           *actor.CityHub
+	mux           *http.ServeMux
+	sessionSeq    atomic.Int64
 }
 
 func NewServer(nodeID, publicWsURL string, tokens *auth.TokenManager, hub *actor.CityHub) *Server {
 	s := &Server{
-		nodeID:      nodeID,
-		publicWsURL: publicWsURL,
-		tokens:      tokens,
-		hub:         hub,
-		mux:         http.NewServeMux(),
+		nodeID:         nodeID,
+		publicWsURL:    publicWsURL,
+		defenseBaseURL: "http://127.0.0.1:18081",
+		tokens:         tokens,
+		hub:            hub,
+		mux:            http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
+}
+
+func (s *Server) SetDefenseBaseURL(u string) {
+	if strings.TrimSpace(u) != "" {
+		s.defenseBaseURL = strings.TrimRight(strings.TrimSpace(u), "/")
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -45,6 +53,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/auth/login", s.handleLogin)
 	s.mux.HandleFunc("/api/v1/cities", s.handleCities)
 	s.mux.HandleFunc("/api/v1/cities/", s.handleCityByID)
+	s.mux.HandleFunc("/api/v1/world/region", s.handleRegionWorld)
+	s.mux.HandleFunc("/api/v1/world/orders", s.handleTradeOrders)
+	s.mux.HandleFunc("/api/v1/world/orders/accept", s.handleAcceptTradeOrder)
+	s.mux.HandleFunc("/api/v1/world/orders/cancel", s.handleCancelTradeOrder)
+	s.mux.HandleFunc("/api/v1/world/aid", s.handleNeighborAid)
+	s.mux.HandleFunc("/api/v1/internal/defense-settle", s.handleDefenseSettle)
 	s.mux.HandleFunc("/ws/city", s.handleCityWebSocket)
 }
 
@@ -53,7 +67,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"ok":      true,
 		"node_id": s.nodeID,
 		"service": "yunjian-city-node",
-		"version": "0.2.0",
+		"version": "0.3.0",
 	})
 }
 
@@ -67,7 +81,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, domain.LoginResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
-	tok, claims, err := s.tokens.Issue(req.Account, req.Nickname, req.Platform)
+	tok, claims, err := s.tokens.IssueWithAvatar(req.Account, req.Nickname, req.Platform, req.AvatarID)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, domain.LoginResponse{Ok: false, Error: err.Error()})
 		return
@@ -80,14 +94,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		wsURL = fmt.Sprintf("%s://%s/ws/city", scheme, r.Host)
 	}
-	log.Printf("city_node event=login_ok player_id=%s platform=%s", claims.PlayerID, claims.Platform)
+	log.Printf("city_node event=login_ok player_id=%s avatar=%s platform=%s", claims.PlayerID, claims.AvatarID, claims.Platform)
 	writeJSON(w, http.StatusOK, domain.LoginResponse{
 		Ok:            true,
 		Token:         tok,
 		PlayerID:      claims.PlayerID,
 		Nickname:      claims.Nickname,
+		AvatarID:      claims.AvatarID,
 		WsURL:         wsURL,
-		ServerVersion: "yunjian-city-node/0.2.0",
+		DefenseURL:    s.defenseBaseURL,
+		ServerVersion: "yunjian-city-node/0.3.0",
 	})
 }
 
@@ -163,6 +179,7 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 		SessionID: sid,
 		PlayerID:  claims.PlayerID,
 		Nickname:  claims.Nickname,
+		AvatarID:  claims.AvatarID,
 		Outbound:  make(chan string, 128),
 	}
 
@@ -217,6 +234,7 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 				authed = true
 				session.PlayerID = c.PlayerID
 				session.Nickname = c.Nickname
+				session.AvatarID = c.AvatarID
 			}
 			if !authed {
 				return
@@ -309,8 +327,168 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
 				joinedCity.Chat(session, p.Text)
 			}
+		case "set_member_role":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.SetMemberRolePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.SetMemberRole(session, p)
+			}
+		case "set_open_build":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.SetOpenBuildPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.SetOpenBuild(session, p)
+			}
+		case "update_avatar":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.UpdateAvatarPayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.UpdateAvatar(session, p.AvatarID)
+			}
+		case "cursor_move":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.CursorMovePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.CursorMove(session, p.X, p.Y)
+			}
 		}
 	}
+}
+
+func (s *Server) handleRegionWorld(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.hub.Region().BuildWorldSnapshot())
+}
+
+func (s *Server) handleTradeOrders(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":     true,
+			"orders": s.hub.Region().ListOpenOrders(),
+		})
+	case http.MethodPost:
+		claims, ok := s.requireAuth(w, r)
+		if !ok {
+			return
+		}
+		var req domain.CreateTradeOrderRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+			return
+		}
+		resp := s.hub.Region().CreateOrder(claims.PlayerID, claims.Nickname, req)
+		code := http.StatusOK
+		if !resp.Ok {
+			code = http.StatusBadRequest
+		}
+		writeJSON(w, code, resp)
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+	}
+}
+
+func (s *Server) handleAcceptTradeOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.AcceptTradeOrderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Region().AcceptOrder(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleCancelTradeOrder(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.CancelTradeOrderRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Region().CancelOrder(claims.PlayerID, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleNeighborAid(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.NeighborAidRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.NeighborAidResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Region().SendNeighborAid(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	var req domain.DefenseSettleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.DefenseSettleResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", req.MatchID, req.CityID, req.Mode, req.Victory, req.WavesCleared, req.RewardSilver, req.RewardHonor)
+	if !s.tokens.VerifyMessage(canonical, req.Signature) {
+		writeJSON(w, http.StatusUnauthorized, domain.DefenseSettleResponse{Ok: false, Error: "invalid settlement signature"})
+		return
+	}
+	cityActor, ok := s.hub.Get(req.CityID)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, domain.DefenseSettleResponse{Ok: false, Error: "city not found"})
+		return
+	}
+	resp := cityActor.ApplyDefenseSettlement(req)
+	log.Printf("city_node event=defense_settled city_id=%s match_id=%s dup=%t silver=%d honor=%d",
+		req.CityID, req.MatchID, resp.Duplicate, req.RewardSilver, req.RewardHonor)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) requireAuth(w http.ResponseWriter, r *http.Request) (auth.Claims, bool) {

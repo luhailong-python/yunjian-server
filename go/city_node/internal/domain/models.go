@@ -6,6 +6,7 @@ type LoginRequest struct {
 	Account  string `json:"account"`
 	Nickname string `json:"nickname"`
 	Platform string `json:"platform"`
+	AvatarID string `json:"avatarId,omitempty"`
 }
 
 type LoginResponse struct {
@@ -14,21 +15,29 @@ type LoginResponse struct {
 	Token         string `json:"token,omitempty"`
 	PlayerID      string `json:"playerId,omitempty"`
 	Nickname      string `json:"nickname,omitempty"`
+	AvatarID      string `json:"avatarId,omitempty"`
 	WsURL         string `json:"wsUrl,omitempty"`
+	DefenseURL    string `json:"defenseUrl,omitempty"`
 	ServerVersion string `json:"serverVersion,omitempty"`
 }
 
 type CitySummary struct {
-	CityID        string `json:"cityId"`
-	Name          string `json:"name"`
-	OwnerID       string `json:"ownerId"`
-	OwnerName     string `json:"ownerName"`
-	Width         int    `json:"width"`
-	Height        int    `json:"height"`
-	Population    int    `json:"population"`
-	Treasury      int64  `json:"treasury"`
-	OnlinePlayers int    `json:"onlinePlayers"`
-	BuildingCount int    `json:"buildingCount"`
+	CityID         string  `json:"cityId"`
+	Name           string  `json:"name"`
+	OwnerID        string  `json:"ownerId"`
+	OwnerName      string  `json:"ownerName"`
+	Width          int     `json:"width"`
+	Height         int     `json:"height"`
+	Population     int     `json:"population"`
+	Treasury       int64   `json:"treasury"`
+	OnlinePlayers  int     `json:"onlinePlayers"`
+	BuildingCount  int     `json:"buildingCount"`
+	MapX           float64 `json:"mapX"`
+	MapY           float64 `json:"mapY"`
+	ProsperityTier int     `json:"prosperityTier"`
+	Honor          int     `json:"honor"`
+	HasDisaster    bool    `json:"hasDisaster"`
+	OpenBuild      bool    `json:"openBuild"`
 }
 
 type ListCitiesResponse struct {
@@ -136,6 +145,22 @@ type CityStats struct {
 	WateredCoords     []Coord      `json:"wateredCoords"`
 }
 
+type CityMember struct {
+	PlayerID string `json:"playerId"`
+	Nickname string `json:"nickname"`
+	Role     string `json:"role"` // owner | builder | visitor
+	AvatarID string `json:"avatarId"`
+}
+
+type OnlinePlayer struct {
+	PlayerID string `json:"playerId"`
+	Nickname string `json:"nickname"`
+	Role     string `json:"role"`
+	AvatarID string `json:"avatarId"`
+	CursorX  int    `json:"cursorX"`
+	CursorY  int    `json:"cursorY"`
+}
+
 type CitySnapshot struct {
 	CityID           string             `json:"cityId"`
 	Name             string             `json:"name"`
@@ -150,6 +175,13 @@ type CitySnapshot struct {
 	Buildings        []BuildingInstance `json:"buildings"`
 	Disasters        []DisasterInstance `json:"disasters"`
 	RecentNews       []NewsEvent        `json:"recentNews"`
+	OpenBuild        bool               `json:"openBuild"`
+	Members          []CityMember       `json:"members"`
+	OnlineRoster     []OnlinePlayer     `json:"onlineRoster"`
+	Honor            int                `json:"honor"`
+	MapX             float64            `json:"mapX"`
+	MapY             float64            `json:"mapY"`
+	SettledMatches   []string           `json:"settledMatches,omitempty"`
 }
 
 type WsEnvelope struct {
@@ -248,6 +280,7 @@ type ZoneUpdatedPayload struct {
 type ChatPayload struct {
 	SenderID   string `json:"senderId"`
 	SenderName string `json:"senderName"`
+	AvatarID   string `json:"avatarId,omitempty"`
 	Text       string `json:"text"`
 	SentAtUnix int64  `json:"sentAtUnix"`
 }
@@ -255,7 +288,112 @@ type ChatPayload struct {
 type PresencePayload struct {
 	OnlinePlayers int    `json:"onlinePlayers"`
 	PlayerName    string `json:"playerName"`
+	AvatarID      string `json:"avatarId,omitempty"`
 	Action        string `json:"action"`
+}
+
+type SetMemberRolePayload struct {
+	TargetPlayerID string `json:"targetPlayerId"`
+	Role           string `json:"role"` // builder | visitor
+}
+
+type SetOpenBuildPayload struct {
+	OpenBuild bool `json:"openBuild"`
+}
+
+type UpdateAvatarPayload struct {
+	AvatarID string `json:"avatarId"`
+}
+
+type CursorMovePayload struct {
+	PlayerID string `json:"playerId,omitempty"`
+	Nickname string `json:"nickname,omitempty"`
+	AvatarID string `json:"avatarId,omitempty"`
+	X        int    `json:"x"`
+	Y        int    `json:"y"`
+}
+
+type RosterUpdatedPayload struct {
+	OpenBuild    bool           `json:"openBuild"`
+	Members      []CityMember   `json:"members"`
+	OnlineRoster []OnlinePlayer `json:"onlineRoster"`
+}
+
+type TradeOrder struct {
+	OrderID        string `json:"orderId"`
+	SellerCityID   string `json:"sellerCityId"`
+	SellerCityName string `json:"sellerCityName"`
+	SellerPlayerID string `json:"sellerPlayerId"`
+	SellerName     string `json:"sellerName"`
+	ResourceType   string `json:"resourceType"` // power | water | silver_pack
+	Amount         int    `json:"amount"`
+	PriceSilver    int64  `json:"priceSilver"`
+	Status         string `json:"status"` // open | filled | cancelled
+	CreatedAtUnix  int64  `json:"createdAtUnix"`
+}
+
+type CreateTradeOrderRequest struct {
+	SellerCityID string `json:"sellerCityId"`
+	ResourceType string `json:"resourceType"`
+	Amount       int    `json:"amount"`
+	PriceSilver  int64  `json:"priceSilver"`
+}
+
+type AcceptTradeOrderRequest struct {
+	OrderID     string `json:"orderId"`
+	BuyerCityID string `json:"buyerCityId"`
+}
+
+type CancelTradeOrderRequest struct {
+	OrderID string `json:"orderId"`
+}
+
+type TradeOrderResponse struct {
+	Ok    bool        `json:"ok"`
+	Error string      `json:"error,omitempty"`
+	Order *TradeOrder `json:"order,omitempty"`
+}
+
+type RegionWorldResponse struct {
+	Ok       bool          `json:"ok"`
+	Error    string        `json:"error,omitempty"`
+	Cities   []CitySummary `json:"cities"`
+	Rankings []CitySummary `json:"rankings"`
+	Orders   []TradeOrder  `json:"orders"`
+}
+
+type NeighborAidRequest struct {
+	FromCityID   string `json:"fromCityId"`
+	TargetCityID string `json:"targetCityId"`
+	SilverGift   int64  `json:"silverGift"`
+}
+
+type NeighborAidResponse struct {
+	Ok                bool   `json:"ok"`
+	Error             string `json:"error,omitempty"`
+	ExtinguishedCount int    `json:"extinguishedCount"`
+	HonorGranted      int    `json:"honorGranted"`
+	Message           string `json:"message,omitempty"`
+}
+
+type DefenseSettleRequest struct {
+	MatchID      string `json:"matchId"`
+	CityID       string `json:"cityId"`
+	Mode         string `json:"mode"` // coop_wave | pvp_duel
+	Victory      bool   `json:"victory"`
+	WavesCleared int    `json:"wavesCleared"`
+	RewardSilver int64  `json:"rewardSilver"`
+	RewardHonor  int    `json:"rewardHonor"`
+	Headline     string `json:"headline"`
+	Signature    string `json:"signature"`
+}
+
+type DefenseSettleResponse struct {
+	Ok         bool   `json:"ok"`
+	Error      string `json:"error,omitempty"`
+	Duplicate  bool   `json:"duplicate,omitempty"`
+	NewHonor   int    `json:"newHonor,omitempty"`
+	NewBalance int64  `json:"newBalance,omitempty"`
 }
 
 type ErrorPayload struct {

@@ -20,6 +20,7 @@ import (
 type Config struct {
 	ListenAddr     string `json:"listen_addr"`
 	PublicWsURL    string `json:"public_ws_url"`
+	DefenseBaseURL string `json:"defense_base_url"`
 	DataDir        string `json:"data_dir"`
 	TokenSecret    string `json:"token_secret"`
 	TickIntervalMs int    `json:"tick_interval_ms"`
@@ -29,6 +30,7 @@ type Config struct {
 func loadConfig(path string) Config {
 	cfg := Config{
 		ListenAddr:     ":18080",
+		DefenseBaseURL: "http://127.0.0.1:18081",
 		DataDir:        "./data/cities",
 		TokenSecret:    "yunjian-dev-secret-change-in-prod",
 		TickIntervalMs: 3000,
@@ -45,6 +47,9 @@ func loadConfig(path string) Config {
 	}
 	if v := os.Getenv("CITY_NODE_TOKEN_SECRET"); v != "" {
 		cfg.TokenSecret = v
+	}
+	if v := os.Getenv("DEFENSE_NODE_URL"); v != "" {
+		cfg.DefenseBaseURL = v
 	}
 	return cfg
 }
@@ -65,6 +70,7 @@ func main() {
 
 	tokens := auth.NewTokenManager(cfg.TokenSecret, 24*time.Hour)
 	srv := server.NewServer(cfg.NodeID, cfg.PublicWsURL, tokens, hub)
+	srv.SetDefenseBaseURL(cfg.DefenseBaseURL)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
