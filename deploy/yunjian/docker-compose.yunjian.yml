@@ -1,5 +1,5 @@
 services:
-  # 云间城记独立多人城建节点（完全不依赖上游回合制 battle 服务）
+  # 云间城记局外平台与多人城建节点（独立战斗服已拆至主控仓 battle/ submodule: yunjian-battle）
   yunjian-city-node:
     build:
       context: ../../go/city_node
@@ -14,22 +14,6 @@ services:
       - CITY_NODE_TOKEN_SECRET=yunjian-dev-secret-change-in-prod
     volumes:
       - yunjian_city_data:/data/cities
-    restart: unless-stopped
-
-  # 云间城记独立实时多人守城/演武战服（协同守城 + PvP 城主攻防演武，零依赖上游旧战斗服）
-  yunjian-defense-node:
-    build:
-      context: ../../go/defense_node
-      dockerfile: Dockerfile
-    container_name: yunjian-defense-node
-    ports:
-      - "18081:18081"
-    environment:
-      - DEFENSE_NODE_LISTEN=:18081
-      - CITY_NODE_URL=http://yunjian-city-node:18080
-      - CITY_NODE_TOKEN_SECRET=yunjian-dev-secret-change-in-prod
-    depends_on:
-      - yunjian-city-node
     restart: unless-stopped
 
 volumes:
