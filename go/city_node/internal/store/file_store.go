@@ -26,6 +26,10 @@ func NewFileStore(dir string) (*FileStore, error) {
 	return &FileStore{dir: dir}, nil
 }
 
+func (s *FileStore) Dir() string {
+	return s.dir
+}
+
 func (s *FileStore) LoadAll() ([]domain.CitySnapshot, error) {
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {

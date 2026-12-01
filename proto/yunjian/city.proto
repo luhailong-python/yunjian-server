@@ -189,6 +189,66 @@ message CitySnapshot {
   int32 honor = 17;
   float map_x = 18;
   float map_y = 19;
+  int32 charm_count = 20;
+  string shared_theme_id = 21;
+  CityDefenseSynergy defense_synergy = 22;
+  repeated CityMilestone milestones = 23;
+  repeated string unlocked_landmarks = 24;
+}
+
+message CityDefenseSynergy {
+  int32 power_coverage_pct = 1;
+  int32 water_coverage_pct = 2;
+  int32 thunder_haste_pct = 3;
+  int32 water_slow_pct = 4;
+  int32 repair_boost_pct = 5;
+  int32 start_spirit_bonus = 6;
+  int32 max_hp_bonus = 7;
+  repeated string summary_tags = 8;
+}
+
+message CityMilestone {
+  string milestone_id = 1;
+  string title = 2;
+  string description = 3;
+  bool completed = 4;
+  int64 reward_silver = 5;
+  int32 reward_honor = 6;
+}
+
+message NeighborCharmRequest {
+  string from_city_id = 1;
+  string target_city_id = 2;
+  string greeting = 3;
+}
+
+message CosmeticCatalogItem {
+  string item_id = 1;
+  string category = 2;
+  string name = 3;
+  string description = 4;
+  int32 price_cny = 5;
+  int32 cosmetic_coins_cost = 6;
+  bool zero_pay_to_win = 7;
+  string applicable_platforms = 8;
+  bool shareable_in_room = 9;
+}
+
+message PlayerCommerceProfile {
+  string player_id = 1;
+  string nickname = 2;
+  int32 cosmetic_coins = 3;
+  repeated string owned_items = 4;
+  string equipped_theme = 5;
+  string equipped_tower_skin = 6;
+  string equipped_frame = 7;
+  string equipped_title = 8;
+  string equipped_banner = 9;
+  bool share_theme_in_room = 10;
+  bool ad_free_forever = 11;
+  bool journey_pass_owned = 12;
+  int32 journey_xp = 13;
+  int32 journey_level = 14;
 }
 
 message PlaceBuildingRequest {

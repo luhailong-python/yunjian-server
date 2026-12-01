@@ -467,3 +467,175 @@ func TestRegionWorldPermissionsTradeAidAndDefenseSettle(t *testing.T) {
 		t.Fatalf("unexpected region world snapshot: %+v", world)
 	}
 }
+
+func TestFairCommerceSynergyMilestonesAndNeighborCharm(t *testing.T) {
+	st, err := store.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	hub, err := actor.NewCityHub(st, 5*time.Second)
+	if err != nil {
+		t.Fatalf("NewCityHub: %v", err)
+	}
+	defer hub.Shutdown()
+
+	tokens := auth.NewTokenManager("fair-commerce-secret", time.Hour)
+	srv := NewServer("test-node-fair", "", tokens, hub)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	httpReq := func(method, path, bearer string, body any, out any) int {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req, _ := http.NewRequest(method, ts.URL+path, rdr)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		if out != nil {
+			_ = json.NewDecoder(resp.Body).Decode(out)
+		}
+		return resp.StatusCode
+	}
+
+	var loginA, loginB domain.LoginResponse
+	httpReq(http.MethodPost, "/api/v1/auth/login", "", domain.LoginRequest{Account: "fairA", Nickname: "清风城主", Platform: "wx_minigame"}, &loginA)
+	httpReq(http.MethodPost, "/api/v1/auth/login", "", domain.LoginRequest{Account: "fairB", Nickname: "明月城主", Platform: "steam"}, &loginB)
+	if !loginA.Ok || !loginB.Ok {
+		t.Fatalf("login failed")
+	}
+
+	var cityA, cityB domain.CreateCityResponse
+	httpReq(http.MethodPost, "/api/v1/cities", loginA.Token, domain.CreateCityRequest{Name: "清风仙城", Width: 24, Height: 24}, &cityA)
+	httpReq(http.MethodPost, "/api/v1/cities", loginB.Token, domain.CreateCityRequest{Name: "明月仙城", Width: 24, Height: 24}, &cityB)
+
+	// 1. 核验良心商业化红线：0 数值付费、永不过期通行证、绝无强制插屏广告
+	var comm domain.ProfileCommerceResponse
+	httpReq(http.MethodGet, "/api/v1/profile/commerce", loginA.Token, nil, &comm)
+	if !comm.Ok || !comm.ZeroPayToWinGuaranteed || !comm.NeverExpiresPass || !comm.NoForcedInterstitialAds || comm.Profile == nil {
+		t.Fatalf("unexpected commerce policy: %+v", comm)
+	}
+	for _, it := range comm.Catalog {
+		if !it.ZeroPayToWin {
+			t.Fatalf("catalog item violates ZeroPayToWin: %+v", it)
+		}
+	}
+
+	// 2. 串门贴招财符轻互动 + 推进游历经验与一次性里程碑
+	var charmResp domain.NeighborCharmResponse
+	httpReq(http.MethodPost, "/api/v1/world/charm", loginA.Token, domain.NeighborCharmRequest{
+		FromCityID:   cityA.City.CityID,
+		TargetCityID: cityB.City.CityID,
+		Greeting:     "新春招财纳福！",
+	}, &charmResp)
+	if !charmResp.Ok || charmResp.HonorGranted <= 0 || charmResp.JourneyXpGranted <= 0 {
+		t.Fatalf("neighbor charm failed: %+v", charmResp)
+	}
+	// 再贴一次累计游历经验达 60 (>= 50 可领 1 阶永不过期游历奖励)
+	httpReq(http.MethodPost, "/api/v1/world/charm", loginA.Token, domain.NeighborCharmRequest{
+		FromCityID:   cityA.City.CityID,
+		TargetCityID: cityB.City.CityID,
+		Greeting:     "再送招财符！",
+	}, &charmResp)
+
+	// 3. 免费用福禄纪念币解锁纯外观称号并装备
+	var unlockTitle domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/unlock", loginA.Token, domain.UnlockCommerceItemRequest{
+		ItemID: "title_cloud_mayor",
+		Source: "cosmetic_coins",
+	}, &unlockTitle)
+	if !unlockTitle.Ok {
+		t.Fatalf("unlock pure cosmetic title failed: %+v", unlockTitle)
+	}
+	var equipResp domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/equip", loginA.Token, domain.EquipCosmeticRequest{
+		Category: "title",
+		ItemID:   "title_cloud_mayor",
+	}, &equipResp)
+	if !equipResp.Ok || equipResp.Profile.EquippedTitle != "title_cloud_mayor" {
+		t.Fatalf("equip title failed: %+v", equipResp)
+	}
+
+	// 4. 购买永久免广告特权卡 + 永不过期游历通行证，核验激励视频接口自动免广告直通
+	var unlockAdFree domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/unlock", loginA.Token, domain.UnlockCommerceItemRequest{
+		ItemID: "entitlement_ad_free_forever",
+		Source: "store_direct",
+	}, &unlockAdFree)
+	if !unlockAdFree.Ok || !unlockAdFree.Profile.AdFreeForever {
+		t.Fatalf("unlock ad-free card failed: %+v", unlockAdFree)
+	}
+	var adResp domain.VoluntaryRewardedAdResponse
+	httpReq(http.MethodPost, "/api/v1/profile/rewarded-ad", loginA.Token, domain.VoluntaryRewardedAdRequest{
+		Placement: "cosmetic_coin_bonus",
+	}, &adResp)
+	if !adResp.Ok || !adResp.SkippedByAdFreeCard || adResp.GrantedCosmeticCoins != 40 {
+		t.Fatalf("expected ad-free card to skip voluntary rewarded ad, got %+v", adResp)
+	}
+
+	var unlockPass domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/unlock", loginA.Token, domain.UnlockCommerceItemRequest{
+		ItemID: "pass_evergreen_journey",
+		Source: "store_direct",
+	}, &unlockPass)
+	if !unlockPass.Ok || !unlockPass.Profile.JourneyPassOwned {
+		t.Fatalf("unlock journey pass failed: %+v", unlockPass)
+	}
+	var claimFree, claimPass domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/journey/claim", loginA.Token, domain.ClaimJourneyTierRequest{Tier: 1, Track: "free"}, &claimFree)
+	httpReq(http.MethodPost, "/api/v1/profile/journey/claim", loginA.Token, domain.ClaimJourneyTierRequest{Tier: 1, Track: "pass"}, &claimPass)
+	if !claimFree.Ok || !claimPass.Ok {
+		t.Fatalf("claim evergreen journey tier 1 failed: free=%+v pass=%+v", claimFree, claimPass)
+	}
+	// 防重复领取
+	var dupClaim domain.ProfileCommerceResponse
+	if code := httpReq(http.MethodPost, "/api/v1/profile/journey/claim", loginA.Token, domain.ClaimJourneyTierRequest{Tier: 1, Track: "free"}, &dupClaim); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on duplicate journey tier claim, got %d", code)
+	}
+
+	// 5. 核验城建->守城词条联动、里程碑进度与守城胜场解锁奇观图纸
+	settleReq := domain.DefenseSettleRequest{
+		MatchID:      "match_fair_001",
+		CityID:       cityA.City.CityID,
+		Mode:         "coop_wave",
+		Victory:      true,
+		WavesCleared: 5,
+		RewardSilver: 3600,
+		RewardHonor:  100,
+		Headline:     "清风仙城守城凯旋",
+	}
+	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", settleReq.MatchID, settleReq.CityID, settleReq.Mode, settleReq.Victory, settleReq.WavesCleared, settleReq.RewardSilver, settleReq.RewardHonor)
+	settleReq.Signature = tokens.SignMessage(canonical)
+	var sResp domain.DefenseSettleResponse
+	httpReq(http.MethodPost, "/api/v1/internal/defense-settle", "", settleReq, &sResp)
+	if !sResp.Ok {
+		t.Fatalf("defense settle failed: %+v", sResp)
+	}
+
+	var snap domain.CitySnapshot
+	httpReq(http.MethodGet, "/api/v1/cities/"+cityA.City.CityID, "", nil, &snap)
+	if snap.DefenseSynergy.ThunderHastePct <= 0 || snap.DefenseSynergy.WaterSlowPct <= 0 || snap.DefenseSynergy.StartSpiritBonus <= 0 {
+		t.Fatalf("expected positive city->defense synergy, got %+v", snap.DefenseSynergy)
+	}
+	if len(snap.UnlockedLandmarks) == 0 || !snap.HasDefenseVictory || !snap.HasSocialAction {
+		t.Fatalf("expected unlocked landmark & milestones flags, got landmarks=%v defense=%t social=%t",
+			snap.UnlockedLandmarks, snap.HasDefenseVictory, snap.HasSocialAction)
+	}
+	var snapB domain.CitySnapshot
+	httpReq(http.MethodGet, "/api/v1/cities/"+cityB.City.CityID, "", nil, &snapB)
+	if snapB.CharmCount != 2 {
+		t.Fatalf("expected target city charmCount=2, got %d", snapB.CharmCount)
+	}
+}

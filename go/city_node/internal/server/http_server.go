@@ -58,6 +58,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/world/orders/accept", s.handleAcceptTradeOrder)
 	s.mux.HandleFunc("/api/v1/world/orders/cancel", s.handleCancelTradeOrder)
 	s.mux.HandleFunc("/api/v1/world/aid", s.handleNeighborAid)
+	s.mux.HandleFunc("/api/v1/world/charm", s.handleNeighborCharm)
+	s.mux.HandleFunc("/api/v1/profile/commerce", s.handleProfileCommerce)
+	s.mux.HandleFunc("/api/v1/profile/equip", s.handleProfileEquip)
+	s.mux.HandleFunc("/api/v1/profile/unlock", s.handleProfileUnlock)
+	s.mux.HandleFunc("/api/v1/profile/journey/claim", s.handleProfileClaimJourney)
+	s.mux.HandleFunc("/api/v1/profile/rewarded-ad", s.handleProfileRewardedAd)
 	s.mux.HandleFunc("/api/v1/internal/defense-settle", s.handleDefenseSettle)
 	s.mux.HandleFunc("/ws/city", s.handleCityWebSocket)
 }
@@ -465,6 +471,137 @@ func (s *Server) handleNeighborAid(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, resp)
 }
 
+func (s *Server) handleNeighborCharm(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.NeighborCharmRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.NeighborCharmResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Region().SendNeighborCharm(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleProfileCommerce(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.hub.Profiles().BuildCommerceResponse(claims.PlayerID, claims.Nickname))
+}
+
+func (s *Server) handleProfileEquip(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.EquipCosmeticRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().Equip(claims.PlayerID, claims.Nickname, req)
+	if resp.Ok && resp.Profile != nil && strings.EqualFold(req.Category, "theme") && resp.Profile.ShareThemeInRoom {
+		for _, cs := range s.hub.ListSummaries() {
+			if cs.OwnerID == claims.PlayerID {
+				if ca, found := s.hub.Get(cs.CityID); found {
+					ca.SetSharedTheme(resp.Profile.EquippedTheme)
+				}
+			}
+		}
+	}
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleProfileUnlock(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.UnlockCommerceItemRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().Unlock(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleProfileClaimJourney(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.ClaimJourneyTierRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().ClaimJourneyTier(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleProfileRewardedAd(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.VoluntaryRewardedAdRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.VoluntaryRewardedAdResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().RecordVoluntaryRewardedAd(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
 func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -486,6 +623,18 @@ func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resp := cityActor.ApplyDefenseSettlement(req)
+	if resp.Ok && !resp.Duplicate && s.hub.Profiles() != nil {
+		sum := cityActor.Summary()
+		if sum.OwnerID != "" && sum.OwnerID != "system" {
+			xp := 35
+			coins := 15
+			if req.Victory {
+				xp = 80
+				coins = 35
+			}
+			s.hub.Profiles().GrantJourneyXP(sum.OwnerID, sum.OwnerName, xp, coins)
+		}
+	}
 	log.Printf("city_node event=defense_settled city_id=%s match_id=%s dup=%t silver=%d honor=%d",
 		req.CityID, req.MatchID, resp.Duplicate, req.RewardSilver, req.RewardHonor)
 	writeJSON(w, http.StatusOK, resp)

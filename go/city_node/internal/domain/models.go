@@ -38,6 +38,8 @@ type CitySummary struct {
 	Honor          int     `json:"honor"`
 	HasDisaster    bool    `json:"hasDisaster"`
 	OpenBuild      bool    `json:"openBuild"`
+	CharmCount     int     `json:"charmCount"`
+	SharedThemeID  string  `json:"sharedThemeId,omitempty"`
 }
 
 type ListCitiesResponse struct {
@@ -178,10 +180,18 @@ type CitySnapshot struct {
 	OpenBuild        bool               `json:"openBuild"`
 	Members          []CityMember       `json:"members"`
 	OnlineRoster     []OnlinePlayer     `json:"onlineRoster"`
-	Honor            int                `json:"honor"`
-	MapX             float64            `json:"mapX"`
-	MapY             float64            `json:"mapY"`
-	SettledMatches   []string           `json:"settledMatches,omitempty"`
+	Honor               int                `json:"honor"`
+	MapX                float64            `json:"mapX"`
+	MapY                float64            `json:"mapY"`
+	SettledMatches      []string           `json:"settledMatches,omitempty"`
+	CharmCount          int                `json:"charmCount"`
+	SharedThemeID       string             `json:"sharedThemeId,omitempty"`
+	UnlockedLandmarks   []string           `json:"unlockedLandmarks,omitempty"`
+	CompletedMilestones []string           `json:"completedMilestones,omitempty"`
+	HasSocialAction     bool               `json:"hasSocialAction,omitempty"`
+	HasDefenseVictory   bool               `json:"hasDefenseVictory,omitempty"`
+	DefenseSynergy      CityDefenseSynergy `json:"defenseSynergy"`
+	Milestones          []CityMilestone    `json:"milestones"`
 }
 
 type WsEnvelope struct {

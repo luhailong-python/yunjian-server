@@ -42,7 +42,11 @@ var knownRules = map[string]BuildingRule{
 	"xbld-d0": {AssetID: "xbld-d0", FootprintW: 3, FootprintH: 3, BuildCost: 1800, PopCapacity: 120, PowerDemand: 10, WaterDemand: 8, TaxPerTick: 90},
 	"xbld-d1": {AssetID: "xbld-d1", FootprintW: 3, FootprintH: 3, BuildCost: 1500, PopCapacity: 80, PowerDemand: 8, WaterDemand: 8, TaxPerTick: 40},
 	"xbld-d2": {AssetID: "xbld-d2", FootprintW: 3, FootprintH: 3, BuildCost: 1400, PopCapacity: 60, PowerDemand: 8, WaterDemand: 6, TaxPerTick: 35},
+	"xbld-d3": {AssetID: "xbld-d3", FootprintW: 3, FootprintH: 3, BuildCost: 1500, PopCapacity: 60, PowerDemand: 8, WaterDemand: 8, TaxPerTick: 35},
+	"xbld-d6": {AssetID: "xbld-d6", FootprintW: 3, FootprintH: 3, BuildCost: 1400, PopCapacity: 90, PowerDemand: 6, WaterDemand: 6, TaxPerTick: 45},
 	"xbld-f3": {AssetID: "xbld-f3", FootprintW: 2, FootprintH: 2, BuildCost: 1200, PopCapacity: 50, PowerDemand: 4, WaterDemand: 4, TaxPerTick: 65},
+	"xbld-f5": {AssetID: "xbld-f5", FootprintW: 2, FootprintH: 2, BuildCost: 1100, PopCapacity: 60, PowerDemand: 4, WaterDemand: 4, TaxPerTick: 55},
+	"xbld-f8": {AssetID: "xbld-f8", FootprintW: 3, FootprintH: 3, BuildCost: 1900, PopCapacity: 100, PowerDemand: 8, WaterDemand: 6, TaxPerTick: 95},
 	// 公园与自然
 	"xbld-0d": {AssetID: "xbld-0d", FootprintW: 1, FootprintH: 1, BuildCost: 60, PopCapacity: 10, TaxPerTick: 5},
 	"xbld-06": {AssetID: "xbld-06", FootprintW: 1, FootprintH: 1, BuildCost: 15},

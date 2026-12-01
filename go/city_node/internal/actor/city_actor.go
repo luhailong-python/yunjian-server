@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -107,6 +108,18 @@ type msgNeighborAid struct {
 type neighborAidResult struct {
 	extinguished int
 }
+type msgNeighborCharm struct {
+	fromCityName string
+	visitorName  string
+	greeting     string
+	reply        chan neighborCharmResult
+}
+type neighborCharmResult struct {
+	charmCount  int
+	silverBonus int64
+}
+type msgMarkSocial struct{ done chan struct{} }
+type msgSetSharedTheme struct{ themeID string }
 type msgDefenseSettle struct {
 	req   domain.DefenseSettleRequest
 	reply chan domain.DefenseSettleResponse
@@ -136,6 +149,9 @@ func (msgUpdateAvatar) isActorMsg()      {}
 func (msgCursorMove) isActorMsg()        {}
 func (msgAdjustTreasury) isActorMsg()    {}
 func (msgNeighborAid) isActorMsg()       {}
+func (msgNeighborCharm) isActorMsg()     {}
+func (msgMarkSocial) isActorMsg()        {}
+func (msgSetSharedTheme) isActorMsg()    {}
 func (msgDefenseSettle) isActorMsg()     {}
 func (msgForceTick) isActorMsg()         {}
 func (msgChat) isActorMsg()              {}
@@ -168,15 +184,21 @@ type CityActor struct {
 	underground      map[[2]int]domain.UndergroundCell
 	buildings        map[string]domain.BuildingInstance
 	occupancy        map[[2]int]string
-	disasters        map[string]domain.DisasterInstance
-	members          map[string]domain.CityMember
-	settledMatches   map[string]bool
-	recentNews       []domain.NewsEvent
-	sessions         map[string]*Session
-	milestonePop500  bool
-	milestonePop1000 bool
-	seq              int64
-	dirty            bool
+	disasters           map[string]domain.DisasterInstance
+	members             map[string]domain.CityMember
+	settledMatches      map[string]bool
+	charmCount          int
+	sharedThemeID       string
+	unlockedLandmarks   map[string]bool
+	completedMilestones map[string]bool
+	hasSocialAction     bool
+	hasDefenseVictory   bool
+	recentNews          []domain.NewsEvent
+	sessions            map[string]*Session
+	milestonePop500     bool
+	milestonePop1000    bool
+	seq                 int64
+	dirty               bool
 }
 
 func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval time.Duration) *CityActor {
@@ -228,11 +250,30 @@ func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval tim
 		underground:    make(map[[2]int]domain.UndergroundCell, len(snap.Underground)),
 		buildings:      make(map[string]domain.BuildingInstance, len(snap.Buildings)),
 		occupancy:      make(map[[2]int]string, len(snap.Buildings)*2),
-		disasters:      make(map[string]domain.DisasterInstance, len(snap.Disasters)),
-		members:        make(map[string]domain.CityMember, len(snap.Members)+1),
-		settledMatches: make(map[string]bool, len(snap.SettledMatches)),
-		recentNews:     append([]domain.NewsEvent(nil), snap.RecentNews...),
-		sessions:       make(map[string]*Session),
+		disasters:           make(map[string]domain.DisasterInstance, len(snap.Disasters)),
+		members:             make(map[string]domain.CityMember, len(snap.Members)+1),
+		settledMatches:      make(map[string]bool, len(snap.SettledMatches)),
+		charmCount:          snap.CharmCount,
+		sharedThemeID:       snap.SharedThemeID,
+		unlockedLandmarks:   make(map[string]bool, len(snap.UnlockedLandmarks)),
+		completedMilestones: make(map[string]bool, len(snap.CompletedMilestones)),
+		hasSocialAction:     snap.HasSocialAction,
+		hasDefenseVictory:   snap.HasDefenseVictory,
+		recentNews:          append([]domain.NewsEvent(nil), snap.RecentNews...),
+		sessions:            make(map[string]*Session),
+	}
+	if a.sharedThemeID == "" {
+		a.sharedThemeID = "theme_spring_festival"
+	}
+	for _, lm := range snap.UnlockedLandmarks {
+		if lm != "" {
+			a.unlockedLandmarks[lm] = true
+		}
+	}
+	for _, ms := range snap.CompletedMilestones {
+		if ms != "" {
+			a.completedMilestones[ms] = true
+		}
 	}
 	if snap.OwnerID != "" && snap.OwnerID != "system" {
 		a.members[snap.OwnerID] = domain.CityMember{
@@ -267,6 +308,7 @@ func NewCityActor(snap domain.CitySnapshot, st store.CityStore, tickInterval tim
 	}
 	a.recomputeAllAutoTiles()
 	a.recomputeUtilitiesAndStats()
+	a.evaluateMilestones(false)
 	go a.loop()
 	return a
 }
@@ -352,6 +394,36 @@ func (a *CityActor) ApplyNeighborAid(fromCityName, helperName string, silverGift
 	case <-a.stopped:
 		return 0
 	}
+}
+
+// ApplyNeighborCharm 供 RegionWorldActor 触发邻城串门贴招财符轻互动
+func (a *CityActor) ApplyNeighborCharm(fromCityName, visitorName, greeting string) (int, int64) {
+	ch := make(chan neighborCharmResult, 1)
+	if !a.send(msgNeighborCharm{fromCityName: fromCityName, visitorName: visitorName, greeting: greeting, reply: ch}) {
+		return 0, 0
+	}
+	select {
+	case r := <-ch:
+		return r.charmCount, r.silverBonus
+	case <-a.stopped:
+		return 0, 0
+	}
+}
+
+// MarkSocialAction 标记本城已完成一次跨城商贸/驰援/贴招财符互动，推动一次性城主里程碑
+func (a *CityActor) MarkSocialAction() {
+	done := make(chan struct{})
+	if a.send(msgMarkSocial{done: done}) {
+		select {
+		case <-done:
+		case <-a.stopped:
+		}
+	}
+}
+
+// SetSharedTheme 同步城主开启的多人同房共享视觉主题（0 数值加成）
+func (a *CityActor) SetSharedTheme(themeID string) {
+	a.send(msgSetSharedTheme{themeID: themeID})
 }
 
 // ApplyDefenseSettlement 供独立战斗服 defense_node 幂等回调战果与奖励
@@ -461,6 +533,20 @@ func (a *CityActor) loop() {
 				m.reply <- a.handleAdjustTreasury(m)
 			case msgNeighborAid:
 				m.reply <- a.handleNeighborAid(m)
+			case msgNeighborCharm:
+				m.reply <- a.handleNeighborCharm(m)
+			case msgMarkSocial:
+				a.hasSocialAction = true
+				a.evaluateMilestones(true)
+				a.dirty = true
+				a.persistIfDirty()
+				close(m.done)
+			case msgSetSharedTheme:
+				if strings.TrimSpace(m.themeID) != "" {
+					a.sharedThemeID = strings.TrimSpace(m.themeID)
+					a.dirty = true
+					a.persistIfDirty()
+				}
 			case msgDefenseSettle:
 				m.reply <- a.handleDefenseSettle(m.req)
 			case msgForceTick:
@@ -637,6 +723,7 @@ func (a *CityActor) handlePlace(s *Session, req domain.PlaceBuildingPayload) {
 	}
 
 	a.recomputeUtilitiesAndStats()
+	a.evaluateMilestones(true)
 	inst = a.buildings[inst.InstanceID]
 	a.dirty = true
 	a.persistIfDirty()
@@ -1051,6 +1138,26 @@ func (a *CityActor) handleNeighborAid(m msgNeighborAid) neighborAidResult {
 	return neighborAidResult{extinguished: extinguished}
 }
 
+func (a *CityActor) handleNeighborCharm(m msgNeighborCharm) neighborCharmResult {
+	a.charmCount++
+	const bonus int64 = 300
+	a.stats.Treasury += bonus
+	a.honor += 10
+	greeting := strings.TrimSpace(m.greeting)
+	if greeting == "" {
+		greeting = "招财进宝，仙城兴旺！"
+	}
+	a.publishNews(
+		"邻城串门贴招财符",
+		fmt.Sprintf("邻城【%s】城主 %s 串门留符祝福：「%s」，本城国库添喜 %d 两、福禄符 +%d！", m.fromCityName, m.visitorName, greeting, bonus, a.charmCount),
+		"illustration-worldnews",
+	)
+	a.dirty = true
+	a.persistIfDirty()
+	a.broadcast("city_tick", a.stats)
+	return neighborCharmResult{charmCount: a.charmCount, silverBonus: bonus}
+}
+
 func (a *CityActor) handleDefenseSettle(req domain.DefenseSettleRequest) domain.DefenseSettleResponse {
 	if req.MatchID == "" {
 		return domain.DefenseSettleResponse{Ok: false, Error: "missing matchId"}
@@ -1070,6 +1177,21 @@ func (a *CityActor) handleDefenseSettle(req domain.DefenseSettleRequest) domain.
 	if req.RewardHonor > 0 {
 		a.honor += req.RewardHonor
 	}
+	unlockedMsg := ""
+	if req.Victory {
+		a.hasDefenseVictory = true
+		for _, lm := range []struct{ id, label string }{
+			{"xbld-f5", "藏书阁奇观图纸"},
+			{"xbld-f8", "仙舟渡奇观图纸"},
+			{"xbld-f3", "招财聚宝城主府图纸"},
+		} {
+			if !a.unlockedLandmarks[lm.id] {
+				a.unlockedLandmarks[lm.id] = true
+				unlockedMsg = " 解锁城建地标：" + lm.label + "！"
+				break
+			}
+		}
+	}
 	headline := req.Headline
 	if headline == "" {
 		if req.Victory {
@@ -1084,9 +1206,10 @@ func (a *CityActor) handleDefenseSettle(req domain.DefenseSettleRequest) domain.
 	}
 	a.publishNews(
 		headline,
-		fmt.Sprintf("战局（%s）结束，击退 %d 波攻势，国库获赏 %d 两，城池荣誉 +%d。", req.Mode, req.WavesCleared, req.RewardSilver, req.RewardHonor),
+		fmt.Sprintf("战局（%s）结束，击退 %d 波攻势，国库获赏 %d 两，城池荣誉 +%d。%s", req.Mode, req.WavesCleared, req.RewardSilver, req.RewardHonor, unlockedMsg),
 		illus,
 	)
+	a.evaluateMilestones(true)
 	a.dirty = true
 	a.persistIfDirty()
 	a.broadcast("city_tick", a.stats)
@@ -1203,7 +1326,7 @@ func (a *CityActor) handleTick(forced bool) {
 	a.stats.Treasury += taxIncome - a.stats.LastUpkeepExpense
 	a.stats.OnlinePlayers = len(a.sessions)
 
-	// 4. 人口里程碑新闻事件
+	// 4. 人口里程碑新闻事件与一次性城主晋升里程碑评估
 	if a.stats.Population >= 500 && !a.milestonePop500 {
 		a.milestonePop500 = true
 		a.publishNews("云间新镇初成！", fmt.Sprintf("《%s》常住人口突破 500 人，坊市渐兴！", a.name), "illustration-worldnews")
@@ -1212,6 +1335,7 @@ func (a *CityActor) handleTick(forced bool) {
 		a.milestonePop1000 = true
 		a.publishNews("千人仙城庆典", fmt.Sprintf("《%s》人口突破 1,000 人大关，跻身九州名城之列！", a.name), "illustration-401")
 	}
+	a.evaluateMilestones(true)
 
 	a.dirty = true
 	if forced || a.stats.ServerTick%5 == 0 {
@@ -1432,6 +1556,117 @@ func worldMapSlot(idx int) (float64, float64) {
 	return s[0], s[1]
 }
 
+// computeDefenseSynergy 将真实城建布局转化为守城可视化战术词条（电厂->雷塔攻速、水厂->寒水减速、消防/医馆->抢修回血、市政地标->开局灵力与城防）
+func (a *CityActor) computeDefenseSynergy() domain.CityDefenseSynergy {
+	powerPlants := 0
+	waterPlants := 0
+	emergencyCivic := 0
+	landmarks := 0
+	for _, b := range a.buildings {
+		id := strings.ToLower(b.AssetID)
+		switch id {
+		case "xbld-c8", "xbld-c9":
+			powerPlants++
+		case "xbld-dc", "xbld-eb":
+			waterPlants++
+		case "xbld-d3", "xbld-d1":
+			emergencyCivic++
+		case "xbld-d0", "xbld-f3", "xbld-f5", "xbld-f8", "xbld-d6":
+			landmarks++
+		}
+	}
+	pCov := 60
+	if a.stats.PowerDemand > 0 {
+		pCov = clampInt(a.stats.PowerProduced*100/a.stats.PowerDemand, 0, 100)
+	}
+	wCov := clampInt(a.stats.WateredTileCount*3, 0, 100)
+	thunderHaste := clampInt(powerPlants*8+pCov/10, 0, 25)
+	waterSlow := clampInt(waterPlants*8+wCov/10, 0, 25)
+	repairBoost := clampInt(emergencyCivic*15, 0, 35)
+	spiritBonus := clampInt(landmarks*12+len(a.unlockedLandmarks)*8, 0, 60)
+	hpBonus := clampInt((pCov+wCov)/3+landmarks*15, 0, 120)
+
+	tags := make([]string, 0, 4)
+	if thunderHaste > 0 {
+		tags = append(tags, fmt.Sprintf("灵电充沛：雷塔攻速+%d%%", thunderHaste))
+	}
+	if waterSlow > 0 {
+		tags = append(tags, fmt.Sprintf("水脉通达：寒水缓速+%d%%", waterSlow))
+	}
+	if repairBoost > 0 {
+		tags = append(tags, fmt.Sprintf("应急齐备：抢修回血+%d%%", repairBoost))
+	}
+	if spiritBonus > 0 {
+		tags = append(tags, fmt.Sprintf("地标聚灵：开局灵力+%d", spiritBonus))
+	}
+	return domain.CityDefenseSynergy{
+		PowerCoveragePct: pCov,
+		WaterCoveragePct: wCov,
+		ThunderHastePct:  thunderHaste,
+		WaterSlowPct:     waterSlow,
+		RepairBoostPct:   repairBoost,
+		StartSpiritBonus: spiritBonus,
+		MaxHpBonus:       hpBonus,
+		SummaryTags:      tags,
+	}
+}
+
+func (a *CityActor) buildMilestones() []domain.CityMilestone {
+	hasCivic := false
+	for _, b := range a.buildings {
+		id := strings.ToLower(b.AssetID)
+		if id == "xbld-d0" || id == "xbld-f3" || id == "xbld-f5" || id == "xbld-f8" || id == "xbld-d3" {
+			hasCivic = true
+			break
+		}
+	}
+	defs := []struct {
+		id     string
+		title  string
+		desc   string
+		done   bool
+		silver int64
+		honor  int
+	}{
+		{"ms_power_water", "初通水电", "城池同时具备供电产出与地下供水覆盖（一次性里程碑，无每日任务）", a.stats.PowerProduced > 0 && a.stats.WateredTileCount > 0, 800, 20},
+		{"ms_pop_150", "百户云集", "通过规划住宅与配套使城池人口达到 150 人", a.stats.Population >= 150, 1200, 30},
+		{"ms_landmark", "立城公署", "城内建成府衙、城主府、消防署或奇观地标", hasCivic, 1000, 25},
+		{"ms_trade_or_aid", "四海睦邻", "完成任意一次跨城商贸、邻城驰援或串门贴招财符", a.hasSocialAction || a.charmCount > 0, 1500, 40},
+		{"ms_first_defense", "护城初捷", "参与一次协同守城或城主攻防演武并取得胜利", a.hasDefenseVictory, 2000, 60},
+		{"ms_prosperity_3", "三阶仙城", "城池大区繁荣度晋升至 Lv.3 以上", computeProsperityTier(a.stats.Population, len(a.buildings), a.honor) >= 3, 2500, 80},
+	}
+	out := make([]domain.CityMilestone, 0, len(defs))
+	for _, d := range defs {
+		completed := a.completedMilestones[d.id] || d.done
+		out = append(out, domain.CityMilestone{
+			MilestoneID:  d.id,
+			Title:        d.title,
+			Description:  d.desc,
+			Completed:    completed,
+			RewardSilver: d.silver,
+			RewardHonor:  d.honor,
+		})
+	}
+	return out
+}
+
+func (a *CityActor) evaluateMilestones(emitNews bool) {
+	for _, ms := range a.buildMilestones() {
+		if ms.Completed && !a.completedMilestones[ms.MilestoneID] {
+			a.completedMilestones[ms.MilestoneID] = true
+			if emitNews {
+				a.stats.Treasury += ms.RewardSilver
+				a.honor += ms.RewardHonor
+				a.publishNews(
+					"城主里程碑达成："+ms.Title,
+					fmt.Sprintf("本城达成一次性晋升目标【%s】，国库奖赏 %d 两，荣誉 +%d！（随时游玩随时领，绝无每日打卡）", ms.Title, ms.RewardSilver, ms.RewardHonor),
+					"illustration-planning",
+				)
+			}
+		}
+	}
+}
+
 func (a *CityActor) buildSummary() domain.CitySummary {
 	return domain.CitySummary{
 		CityID:         a.cityID,
@@ -1450,6 +1685,8 @@ func (a *CityActor) buildSummary() domain.CitySummary {
 		Honor:          a.honor,
 		HasDisaster:    len(a.disasters) > 0,
 		OpenBuild:      a.openBuild,
+		CharmCount:     a.charmCount,
+		SharedThemeID:  a.sharedThemeID,
 	}
 }
 
@@ -1474,27 +1711,43 @@ func (a *CityActor) buildSnapshot() domain.CitySnapshot {
 	for mid := range a.settledMatches {
 		settled = append(settled, mid)
 	}
+	landmarks := make([]string, 0, len(a.unlockedLandmarks))
+	for lm := range a.unlockedLandmarks {
+		landmarks = append(landmarks, lm)
+	}
+	compMs := make([]string, 0, len(a.completedMilestones))
+	for id := range a.completedMilestones {
+		compMs = append(compMs, id)
+	}
 	return domain.CitySnapshot{
-		CityID:           a.cityID,
-		Name:             a.name,
-		OwnerID:          a.ownerID,
-		OwnerName:        a.ownerName,
-		Width:            a.width,
-		Height:           a.height,
-		Stats:            a.stats,
-		TerrainOverrides: terrains,
-		Zones:            zones,
-		Underground:      under,
-		Buildings:        blds,
-		Disasters:        a.listDisasters(),
-		RecentNews:       append([]domain.NewsEvent(nil), a.recentNews...),
-		OpenBuild:        a.openBuild,
-		Members:          a.buildMembersList(),
-		OnlineRoster:     a.buildOnlineRoster(),
-		Honor:            a.honor,
-		MapX:             a.mapX,
-		MapY:             a.mapY,
-		SettledMatches:   settled,
+		CityID:              a.cityID,
+		Name:                a.name,
+		OwnerID:             a.ownerID,
+		OwnerName:           a.ownerName,
+		Width:               a.width,
+		Height:              a.height,
+		Stats:               a.stats,
+		TerrainOverrides:    terrains,
+		Zones:               zones,
+		Underground:         under,
+		Buildings:           blds,
+		Disasters:           a.listDisasters(),
+		RecentNews:          append([]domain.NewsEvent(nil), a.recentNews...),
+		OpenBuild:           a.openBuild,
+		Members:             a.buildMembersList(),
+		OnlineRoster:        a.buildOnlineRoster(),
+		Honor:               a.honor,
+		MapX:                a.mapX,
+		MapY:                a.mapY,
+		SettledMatches:      settled,
+		CharmCount:          a.charmCount,
+		SharedThemeID:       a.sharedThemeID,
+		UnlockedLandmarks:   landmarks,
+		CompletedMilestones: compMs,
+		HasSocialAction:     a.hasSocialAction,
+		HasDefenseVictory:   a.hasDefenseVictory,
+		DefenseSynergy:      a.computeDefenseSynergy(),
+		Milestones:          a.buildMilestones(),
 	}
 }
 
@@ -1581,11 +1834,12 @@ func clampInt(v, lo, hi int) int {
 	return v
 }
 
-// CityHub 管理本节点内所有活跃城池 Actor 与全大区协调 Actor（独立于上游回合制战斗节点）
+// CityHub 管理本节点内所有活跃城池 Actor、大区协调 Actor 与良心外观/游历 ProfileActor（独立于上游回合制战斗节点）
 type CityHub struct {
 	mu           sync.RWMutex
 	actors       map[string]*CityActor
 	region       *RegionWorldActor
+	profiles     *ProfileActor
 	store        store.CityStore
 	tickInterval time.Duration
 	seq          int64
@@ -1609,12 +1863,21 @@ func NewCityHub(st store.CityStore, tickInterval time.Duration) (*CityHub, error
 	if len(h.actors) == 0 {
 		h.seedDefaultCity()
 	}
+	profilePath := ""
+	if fs, ok := st.(*store.FileStore); ok && fs.Dir() != "" {
+		profilePath = filepath.Join(fs.Dir(), "profiles", "profiles.json")
+	}
+	h.profiles = NewProfileActor(profilePath)
 	h.region = NewRegionWorldActor(h)
 	return h, nil
 }
 
 func (h *CityHub) Region() *RegionWorldActor {
 	return h.region
+}
+
+func (h *CityHub) Profiles() *ProfileActor {
+	return h.profiles
 }
 
 func (h *CityHub) seedDefaultCity() {
@@ -1675,6 +1938,9 @@ func (h *CityHub) CreateCity(name, ownerID, ownerName string, width, height int)
 func (h *CityHub) Shutdown() {
 	if h.region != nil {
 		h.region.Stop()
+	}
+	if h.profiles != nil {
+		h.profiles.Stop()
 	}
 	h.mu.RLock()
 	actors := make([]*CityActor, 0, len(h.actors))

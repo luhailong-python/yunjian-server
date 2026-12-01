@@ -40,14 +40,21 @@ type rMsgNeighborAid struct {
 	req        domain.NeighborAidRequest
 	reply      chan domain.NeighborAidResponse
 }
+type rMsgNeighborCharm struct {
+	playerID   string
+	playerName string
+	req        domain.NeighborCharmRequest
+	reply      chan domain.NeighborCharmResponse
+}
 type rMsgStop struct{ done chan struct{} }
 
-func (rMsgCreateOrder) isRegionMsg() {}
-func (rMsgAcceptOrder) isRegionMsg() {}
-func (rMsgCancelOrder) isRegionMsg() {}
-func (rMsgListOrders) isRegionMsg()  {}
-func (rMsgNeighborAid) isRegionMsg() {}
-func (rMsgStop) isRegionMsg()        {}
+func (rMsgCreateOrder) isRegionMsg()   {}
+func (rMsgAcceptOrder) isRegionMsg()   {}
+func (rMsgCancelOrder) isRegionMsg()   {}
+func (rMsgListOrders) isRegionMsg()    {}
+func (rMsgNeighborAid) isRegionMsg()   {}
+func (rMsgNeighborCharm) isRegionMsg() {}
+func (rMsgStop) isRegionMsg()          {}
 
 // RegionWorldActor 独立串行管理全服大区商贸托管单、繁荣度排行与邻城灾情驰援，彻底避免跨城并发双花与死锁
 type RegionWorldActor struct {
@@ -156,6 +163,19 @@ func (r *RegionWorldActor) SendNeighborAid(playerID, playerName string, req doma
 	}
 }
 
+func (r *RegionWorldActor) SendNeighborCharm(playerID, playerName string, req domain.NeighborCharmRequest) domain.NeighborCharmResponse {
+	ch := make(chan domain.NeighborCharmResponse, 1)
+	if !r.send(rMsgNeighborCharm{playerID: playerID, playerName: playerName, req: req, reply: ch}) {
+		return domain.NeighborCharmResponse{Ok: false, Error: "region service stopped"}
+	}
+	select {
+	case out := <-ch:
+		return out
+	case <-r.stopped:
+		return domain.NeighborCharmResponse{Ok: false, Error: "region service stopped"}
+	}
+}
+
 // BuildWorldSnapshot 返回全大区城池坐标、繁荣度排行与跨城商贸挂单
 func (r *RegionWorldActor) BuildWorldSnapshot() domain.RegionWorldResponse {
 	cities := r.hub.ListSummaries()
@@ -198,6 +218,8 @@ func (r *RegionWorldActor) loop() {
 			m.reply <- r.handleCancelOrder(m)
 		case rMsgNeighborAid:
 			m.reply <- r.handleNeighborAid(m)
+		case rMsgNeighborCharm:
+			m.reply <- r.handleNeighborCharm(m)
 		case rMsgStop:
 			close(m.done)
 			return
@@ -295,6 +317,11 @@ func (r *RegionWorldActor) handleAcceptOrder(m rMsgAcceptOrder) domain.TradeOrde
 
 	order.Status = "filled"
 	r.orders[order.OrderID] = order
+	buyerCity.MarkSocialAction()
+	sellerCity.MarkSocialAction()
+	if r.hub.Profiles() != nil {
+		r.hub.Profiles().GrantJourneyXP(m.playerID, m.playerName, 40, 15)
+	}
 	return domain.TradeOrderResponse{Ok: true, Order: &order}
 }
 
@@ -350,10 +377,46 @@ func (r *RegionWorldActor) handleNeighborAid(m rMsgNeighborAid) domain.NeighborA
 		fmt.Sprintf("本城驰援【%s】扑灭 %d 处灾情并赈济 %d 两，全区传颂，荣誉 +%d！", targetCity.Summary().Name, ext, gift, honor),
 		"illustration-recovery",
 	)
+	fromCity.MarkSocialAction()
+	if r.hub.Profiles() != nil {
+		r.hub.Profiles().GrantJourneyXP(m.playerID, m.playerName, 45, 20)
+	}
 	return domain.NeighborAidResponse{
 		Ok:                true,
 		ExtinguishedCount: ext,
 		HonorGranted:      honor,
 		Message:           fmt.Sprintf("已驰援【%s】，扑灭 %d 处灾情，获荣誉 +%d", targetCity.Summary().Name, ext, honor),
+	}
+}
+
+func (r *RegionWorldActor) handleNeighborCharm(m rMsgNeighborCharm) domain.NeighborCharmResponse {
+	if m.req.FromCityID == m.req.TargetCityID {
+		return domain.NeighborCharmResponse{Ok: false, Error: "不能给自己城池贴串门招财符，去邻城串串门吧"}
+	}
+	fromCity, ok := r.hub.Get(m.req.FromCityID)
+	if !ok {
+		return domain.NeighborCharmResponse{Ok: false, Error: "出发城池不存在"}
+	}
+	targetCity, ok := r.hub.Get(m.req.TargetCityID)
+	if !ok {
+		return domain.NeighborCharmResponse{Ok: false, Error: "目标城池不存在"}
+	}
+	fromName := fromCity.Summary().Name
+	targetName := targetCity.Summary().Name
+	charmCount, _ := targetCity.ApplyNeighborCharm(fromName, m.playerName, m.req.Greeting)
+	const selfBonus int64 = 200
+	const honor = 15
+	const jxp = 30
+	_, _, _, _ = fromCity.AdjustTreasury(selfBonus, 0, honor, "", "", "")
+	fromCity.MarkSocialAction()
+	if r.hub.Profiles() != nil {
+		r.hub.Profiles().GrantJourneyXP(m.playerID, m.playerName, jxp, 15)
+	}
+	return domain.NeighborCharmResponse{
+		Ok:               true,
+		HonorGranted:     honor,
+		SilverBonus:      selfBonus,
+		JourneyXpGranted: jxp,
+		Message:          fmt.Sprintf("已赴【%s】串门贴上招财纳福符（该城累计 %d 枚），本城喜得 %d 两与荣誉 +%d，游历经验 +%d！", targetName, charmCount, selfBonus, honor, jxp),
 	}
 }
