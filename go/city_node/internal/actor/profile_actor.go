@@ -53,6 +53,12 @@ type pMsgRewardedAd struct {
 	req      domain.VoluntaryRewardedAdRequest
 	reply    chan domain.VoluntaryRewardedAdResponse
 }
+type pMsgGift struct {
+	senderID   string
+	senderName string
+	req        domain.GiftCosmeticRequest
+	reply      chan domain.GiftCosmeticResponse
+}
 type pMsgStop struct{ done chan struct{} }
 
 func (pMsgGet) isProfileMsg()        {}
@@ -61,6 +67,7 @@ func (pMsgUnlock) isProfileMsg()     {}
 func (pMsgGrantXP) isProfileMsg()    {}
 func (pMsgClaimTier) isProfileMsg()  {}
 func (pMsgRewardedAd) isProfileMsg() {}
+func (pMsgGift) isProfileMsg()       {}
 func (pMsgStop) isProfileMsg()       {}
 
 // ProfileActor 独立单协程串行维护玩家纯外观、永不过期游历通行证与免广告特权，杜绝并发竞态与双花
@@ -196,6 +203,19 @@ func (p *ProfileActor) RecordVoluntaryRewardedAd(playerID, nickname string, req 
 	}
 }
 
+func (p *ProfileActor) GiftCosmetic(senderID, senderName string, req domain.GiftCosmeticRequest) domain.GiftCosmeticResponse {
+	ch := make(chan domain.GiftCosmeticResponse, 1)
+	if !p.send(pMsgGift{senderID: senderID, senderName: senderName, req: req, reply: ch}) {
+		return domain.GiftCosmeticResponse{Ok: false, Error: "profile service stopped"}
+	}
+	select {
+	case v := <-ch:
+		return v
+	case <-p.stopped:
+		return domain.GiftCosmeticResponse{Ok: false, Error: "profile service stopped"}
+	}
+}
+
 func (p *ProfileActor) loop() {
 	defer close(p.stopped)
 	for raw := range p.inbox {
@@ -222,6 +242,8 @@ func (p *ProfileActor) loop() {
 			m.reply <- p.handleClaimTier(m)
 		case pMsgRewardedAd:
 			m.reply <- p.handleRewardedAd(m)
+		case pMsgGift:
+			m.reply <- p.handleGift(m)
 		case pMsgStop:
 			p.persistToDisk()
 			close(m.done)
@@ -283,10 +305,17 @@ func (p *ProfileActor) handleEquip(m pMsgEquip) domain.ProfileCommerceResponse {
 			prof.EquippedTitle = itemID
 		case "banner":
 			prof.EquippedBanner = itemID
+		case "mvp_action":
+			prof.EquippedMvpAction = itemID
+		case "chat_bubble":
+			prof.EquippedChatBubble = itemID
+		case "emote_pack":
+			prof.EquippedEmotePack = itemID
 		default:
 			return domain.ProfileCommerceResponse{Ok: false, Error: "不支持的外观槽位：" + cat}
 		}
 	}
+	prof.TotalCombatBonus = 0 // 强约束：装备任何外观后战力加成恒为 0
 	p.persistToDisk()
 	cp := cloneProfile(prof)
 	return domain.ProfileCommerceResponse{
@@ -306,8 +335,8 @@ func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse
 	if !ok {
 		return domain.ProfileCommerceResponse{Ok: false, Error: "未知商品或外观编号"}
 	}
-	if !item.ZeroPayToWin {
-		return domain.ProfileCommerceResponse{Ok: false, Error: "违反零数值付费红线，拒绝解锁"}
+	if !item.ZeroPayToWin || item.CombatBonus != 0 {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "违反零数值付费红线（combat_bonus != 0），拒绝解锁"}
 	}
 	src := strings.ToLower(strings.TrimSpace(m.req.Source))
 	if src == "" {
@@ -316,7 +345,7 @@ func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse
 	if !containsString(prof.OwnedItems, item.ItemID) {
 		if src == "cosmetic_coins" {
 			if item.CosmeticCoinsCost <= 0 && item.PriceCNY > 0 {
-				return domain.ProfileCommerceResponse{Ok: false, Error: "该特权/DLC 需通过对应渠道直购接口解锁"}
+				return domain.ProfileCommerceResponse{Ok: false, Error: "该特权/DLC/组合包需通过对应渠道直购接口解锁"}
 			}
 			if prof.CosmeticCoins < item.CosmeticCoinsCost {
 				return domain.ProfileCommerceResponse{Ok: false, Error: fmt.Sprintf("福禄纪念币不足（需要 %d，当前 %d）", item.CosmeticCoinsCost, prof.CosmeticCoins)}
@@ -324,18 +353,17 @@ func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse
 			prof.CosmeticCoins -= item.CosmeticCoinsCost
 		}
 		grantItem(prof, item.ItemID)
+		for _, subID := range item.BundleItemIDs {
+			grantItem(prof, subID)
+		}
 		// 特权项与合集 DLC 解锁联动
 		switch item.ItemID {
 		case "entitlement_ad_free_forever":
 			prof.AdFreeForever = true
 		case "pass_evergreen_journey":
 			prof.JourneyPassOwned = true
-		case "dlc_spring_fest_pack":
-			grantItem(prof, "theme_spring_festival")
-			grantItem(prof, "frame_spring_fortune")
-			grantItem(prof, "banner_spring_gold")
-			grantItem(prof, "tower_skin_lion_fire")
 		}
+		prof.TotalCombatBonus = 0
 		p.persistToDisk()
 	}
 	cp := cloneProfile(prof)
@@ -462,6 +490,59 @@ func (p *ProfileActor) handleRewardedAd(m pMsgRewardedAd) domain.VoluntaryReward
 	}
 }
 
+func (p *ProfileActor) handleGift(m pMsgGift) domain.GiftCosmeticResponse {
+	targetID := strings.TrimSpace(m.req.TargetPlayerID)
+	if targetID == "" || targetID == m.senderID {
+		return domain.GiftCosmeticResponse{Ok: false, Error: "请选择一位好友城主赠送纯外观"}
+	}
+	item, ok := domain.LookupCatalogItem(strings.TrimSpace(m.req.ItemID))
+	if !ok {
+		return domain.GiftCosmeticResponse{Ok: false, Error: "赠礼外观编号无效"}
+	}
+	if !item.ZeroPayToWin || item.CombatBonus != 0 {
+		return domain.GiftCosmeticResponse{Ok: false, Error: "仅允许赠送零数值纯外观"}
+	}
+	sender := p.ensureProfile(m.senderID, m.senderName)
+	target := p.ensureProfile(targetID, m.req.TargetNickname)
+	cost := item.CosmeticCoinsCost
+	if cost > 0 {
+		if sender.CosmeticCoins < cost {
+			return domain.GiftCosmeticResponse{Ok: false, Error: fmt.Sprintf("福禄纪念币不足（赠礼需 %d，当前 %d）", cost, sender.CosmeticCoins)}
+		}
+		sender.CosmeticCoins -= cost
+	}
+	grantItem(target, item.ItemID)
+	for _, sub := range item.BundleItemIDs {
+		grantItem(target, sub)
+	}
+	msg := strings.TrimSpace(m.req.Message)
+	if msg == "" {
+		msg = "赠你一份新春道家外观，开黑同游大吉！"
+	}
+	target.GiftsReceived = append(target.GiftsReceived, domain.CosmeticGiftRecord{
+		FromPlayerID: sender.PlayerID,
+		FromNickname: sender.Nickname,
+		ItemID:       item.ItemID,
+		ItemName:     item.Name,
+		Message:      msg,
+		SentAtUnix:   time.Now().Unix(),
+	})
+	if len(target.GiftsReceived) > 20 {
+		target.GiftsReceived = target.GiftsReceived[len(target.GiftsReceived)-20:]
+	}
+	sender.JourneyXP += 25
+	sender.JourneyLevel = computeJourneyLevel(sender.JourneyXP)
+	target.TotalCombatBonus = 0
+	p.persistToDisk()
+	return domain.GiftCosmeticResponse{
+		Ok:             true,
+		ItemID:         item.ItemID,
+		TargetPlayerID: target.PlayerID,
+		CombatBonus:    0,
+		Message:        fmt.Sprintf("已向好友【%s】赠送纯外观《%s》（0 数值加成，游历经验 +25）！", target.Nickname, item.Name),
+	}
+}
+
 func (p *ProfileActor) loadFromDisk() {
 	if p.storePath == "" {
 		return
@@ -548,8 +629,10 @@ func containsInt(list []int, target int) bool {
 
 func cloneProfile(src *domain.PlayerCommerceProfile) domain.PlayerCommerceProfile {
 	cp := *src
+	cp.TotalCombatBonus = 0
 	cp.OwnedItems = append([]string(nil), src.OwnedItems...)
 	cp.ClaimedFreeTiers = append([]int(nil), src.ClaimedFreeTiers...)
 	cp.ClaimedPassTiers = append([]int(nil), src.ClaimedPassTiers...)
+	cp.GiftsReceived = append([]domain.CosmeticGiftRecord(nil), src.GiftsReceived...)
 	return cp
 }

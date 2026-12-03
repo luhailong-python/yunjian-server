@@ -129,6 +129,10 @@ type msgChat struct {
 	session *Session
 	text    string
 }
+type msgQuickEmote struct {
+	session *Session
+	emoteID string
+}
 type msgSummary struct{ reply chan domain.CitySummary }
 type msgSnapshot struct{ reply chan domain.CitySnapshot }
 type msgStop struct{ done chan struct{} }
@@ -155,6 +159,7 @@ func (msgSetSharedTheme) isActorMsg()    {}
 func (msgDefenseSettle) isActorMsg()     {}
 func (msgForceTick) isActorMsg()         {}
 func (msgChat) isActorMsg()              {}
+func (msgQuickEmote) isActorMsg()        {}
 func (msgSummary) isActorMsg()           {}
 func (msgSnapshot) isActorMsg()          {}
 func (msgStop) isActorMsg()              {}
@@ -359,6 +364,9 @@ func (a *CityActor) CursorMove(s *Session, x, y int) {
 	a.send(msgCursorMove{session: s, x: x, y: y})
 }
 func (a *CityActor) Chat(s *Session, text string) { a.send(msgChat{session: s, text: text}) }
+func (a *CityActor) QuickEmote(s *Session, emoteID string) {
+	a.send(msgQuickEmote{session: s, emoteID: emoteID})
+}
 
 // AdjustTreasury 供 RegionWorldActor 原子执行跨城交易/驰援的国库划拨与荣誉发放
 func (a *CityActor) AdjustTreasury(delta, minAfter int64, honorAdd int, newsTitle, newsBody, newsIllus string) (bool, string, int64, int) {
@@ -554,6 +562,8 @@ func (a *CityActor) loop() {
 				close(m.done)
 			case msgChat:
 				a.handleChat(m.session, m.text)
+			case msgQuickEmote:
+				a.handleQuickEmote(m.session, m.emoteID)
 			case msgSummary:
 				m.reply <- a.buildSummary()
 			case msgSnapshot:
@@ -1021,6 +1031,29 @@ func (a *CityActor) handleChat(s *Session, text string) {
 		SenderName: s.Nickname,
 		AvatarID:   s.AvatarID,
 		Text:       text,
+		SentAtUnix: time.Now().Unix(),
+	})
+}
+
+func (a *CityActor) handleQuickEmote(s *Session, emoteID string) {
+	labels := map[string]string{
+		"fortune":       "招财进宝，岁岁长安！",
+		"cheer":         "齐心共筑云间仙城！",
+		"thunder_water": "水雷联动，护城大阵起！",
+		"salute":        "拱手纳福，大吉大利！",
+	}
+	id := strings.ToLower(strings.TrimSpace(emoteID))
+	lbl, ok := labels[id]
+	if !ok {
+		id = "fortune"
+		lbl = labels[id]
+	}
+	a.broadcast("emote_broadcast", domain.QuickEmotePayload{
+		SenderID:   s.PlayerID,
+		SenderName: s.Nickname,
+		AvatarID:   s.AvatarID,
+		EmoteID:    id,
+		Label:      lbl,
 		SentAtUnix: time.Now().Unix(),
 	})
 }

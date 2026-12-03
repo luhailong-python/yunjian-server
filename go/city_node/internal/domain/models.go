@@ -364,6 +364,12 @@ type TradeOrderResponse struct {
 	Order *TradeOrder `json:"order,omitempty"`
 }
 
+type ListTradeOrdersResponse struct {
+	Ok     bool         `json:"ok"`
+	Error  string       `json:"error,omitempty"`
+	Orders []TradeOrder `json:"orders"`
+}
+
 type RegionWorldResponse struct {
 	Ok       bool          `json:"ok"`
 	Error    string        `json:"error,omitempty"`

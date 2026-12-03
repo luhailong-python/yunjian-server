@@ -528,9 +528,12 @@ func TestFairCommerceSynergyMilestonesAndNeighborCharm(t *testing.T) {
 		t.Fatalf("unexpected commerce policy: %+v", comm)
 	}
 	for _, it := range comm.Catalog {
-		if !it.ZeroPayToWin {
-			t.Fatalf("catalog item violates ZeroPayToWin: %+v", it)
+		if !it.ZeroPayToWin || it.CombatBonus != 0 {
+			t.Fatalf("catalog item violates ZeroPayToWin / combatBonus==0: %+v", it)
 		}
+	}
+	if comm.Profile.TotalCombatBonus != 0 {
+		t.Fatalf("expected profile totalCombatBonus==0, got %d", comm.Profile.TotalCombatBonus)
 	}
 
 	// 2. 串门贴招财符轻互动 + 推进游历经验与一次性里程碑
@@ -637,5 +640,51 @@ func TestFairCommerceSynergyMilestonesAndNeighborCharm(t *testing.T) {
 	httpReq(http.MethodGet, "/api/v1/cities/"+cityB.City.CityID, "", nil, &snapB)
 	if snapB.CharmCount != 2 {
 		t.Fatalf("expected target city charmCount=2, got %d", snapB.CharmCount)
+	}
+
+	// 6. 验证组合包折扣解锁 + 新纯外观槽位装备 + 好友外观赠礼 + 联机快捷表情广播
+	var bundleResp domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/unlock", loginA.Token, domain.UnlockCommerceItemRequest{
+		ItemID: "bundle_spring_full",
+		Source: "store_direct",
+	}, &bundleResp)
+	if !bundleResp.Ok || bundleResp.Profile.TotalCombatBonus != 0 {
+		t.Fatalf("unlock discounted cosmetic bundle failed: %+v", bundleResp)
+	}
+	var eqMvp domain.ProfileCommerceResponse
+	httpReq(http.MethodPost, "/api/v1/profile/equip", loginA.Token, domain.EquipCosmeticRequest{
+		Category: "mvp_action",
+		ItemID:   "mvp_spring_salute",
+	}, &eqMvp)
+	if !eqMvp.Ok || eqMvp.Profile.EquippedMvpAction != "mvp_spring_salute" || eqMvp.Profile.TotalCombatBonus != 0 {
+		t.Fatalf("equip mvp_action failed: %+v", eqMvp)
+	}
+
+	var giftResp domain.GiftCosmeticResponse
+	httpReq(http.MethodPost, "/api/v1/profile/gift", loginA.Token, domain.GiftCosmeticRequest{
+		TargetPlayerID: loginB.PlayerID,
+		TargetNickname: loginB.Nickname,
+		ItemID:         "emote_taoist_fest",
+		Message:        "新春开黑同乐！",
+	}, &giftResp)
+	if !giftResp.Ok || giftResp.CombatBonus != 0 {
+		t.Fatalf("gift cosmetic failed: %+v", giftResp)
+	}
+	var commB domain.ProfileCommerceResponse
+	httpReq(http.MethodGet, "/api/v1/profile/commerce", loginB.Token, nil, &commB)
+	if !commB.Ok || len(commB.Profile.GiftsReceived) != 1 || commB.Profile.TotalCombatBonus != 0 {
+		t.Fatalf("expected friend B to receive pure cosmetic gift, got %+v", commB.Profile)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/city"
+	wsA := dialTestWS(t, wsURL+"?token="+url.QueryEscape(loginA.Token)+"&cityId="+url.QueryEscape(cityA.City.CityID))
+	defer wsA.conn.Close()
+	wsA.waitForType(t, "city_snapshot")
+	wsA.sendEnvelope(t, "send_emote", cityA.City.CityID, domain.QuickEmotePayload{EmoteID: "fortune"})
+	emEnv := wsA.waitForType(t, "emote_broadcast")
+	var em domain.QuickEmotePayload
+	_ = json.Unmarshal([]byte(emEnv.PayloadJSON), &em)
+	if em.EmoteID != "fortune" || em.Label == "" {
+		t.Fatalf("unexpected emote broadcast: %+v", em)
 	}
 }

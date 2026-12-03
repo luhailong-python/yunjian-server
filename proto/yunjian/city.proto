@@ -232,6 +232,10 @@ message CosmeticCatalogItem {
   bool zero_pay_to_win = 7;
   string applicable_platforms = 8;
   bool shareable_in_room = 9;
+  int32 combat_bonus = 10; // 硬约束恒为 0
+  int32 original_price_cny = 11;
+  int32 bundle_discount_pct = 12;
+  repeated string bundle_item_ids = 13;
 }
 
 message PlayerCommerceProfile {
@@ -249,6 +253,10 @@ message PlayerCommerceProfile {
   bool journey_pass_owned = 12;
   int32 journey_xp = 13;
   int32 journey_level = 14;
+  int32 total_combat_bonus = 15; // 硬约束恒为 0
+  string equipped_mvp_action = 16;
+  string equipped_chat_bubble = 17;
+  string equipped_emote_pack = 18;
 }
 
 message PlaceBuildingRequest {

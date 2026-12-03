@@ -64,6 +64,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/profile/unlock", s.handleProfileUnlock)
 	s.mux.HandleFunc("/api/v1/profile/journey/claim", s.handleProfileClaimJourney)
 	s.mux.HandleFunc("/api/v1/profile/rewarded-ad", s.handleProfileRewardedAd)
+	s.mux.HandleFunc("/api/v1/profile/gift", s.handleProfileGift)
 	s.mux.HandleFunc("/api/v1/internal/defense-settle", s.handleDefenseSettle)
 	s.mux.HandleFunc("/ws/city", s.handleCityWebSocket)
 }
@@ -333,6 +334,14 @@ func (s *Server) handleCityWebSocket(w http.ResponseWriter, r *http.Request) {
 			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
 				joinedCity.Chat(session, p.Text)
 			}
+		case "send_emote":
+			if joinedCity == nil {
+				continue
+			}
+			var p domain.QuickEmotePayload
+			if err := json.Unmarshal([]byte(env.PayloadJSON), &p); err == nil {
+				joinedCity.QuickEmote(session, p.EmoteID)
+			}
 		case "set_member_role":
 			if joinedCity == nil {
 				continue
@@ -380,9 +389,9 @@ func (s *Server) handleRegionWorld(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTradeOrders(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":     true,
-			"orders": s.hub.Region().ListOpenOrders(),
+		writeJSON(w, http.StatusOK, domain.ListTradeOrdersResponse{
+			Ok:     true,
+			Orders: s.hub.Region().ListOpenOrders(),
 		})
 	case http.MethodPost:
 		claims, ok := s.requireAuth(w, r)
@@ -595,6 +604,28 @@ func (s *Server) handleProfileRewardedAd(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	resp := s.hub.Profiles().RecordVoluntaryRewardedAd(claims.PlayerID, claims.Nickname, req)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
+func (s *Server) handleProfileGift(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.GiftCosmeticRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.GiftCosmeticResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().GiftCosmetic(claims.PlayerID, claims.Nickname, req)
 	code := http.StatusOK
 	if !resp.Ok {
 		code = http.StatusBadRequest

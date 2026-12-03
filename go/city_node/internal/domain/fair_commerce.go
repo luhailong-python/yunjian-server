@@ -3,16 +3,29 @@ package domain
 // 良心商业化与纯外观/游历体系模型（零 Pay-to-Win、永不过期通行证、绝无强制插屏广告与每日打卡逼肝）
 
 type CosmeticCatalogItem struct {
-	ItemID              string `json:"itemId"`
-	Category            string `json:"category"` // theme | tower_skin | avatar_frame | title | banner | dlc_pack | ad_free_card | journey_pass
-	Name                string `json:"name"`
-	Description         string `json:"description"`
-	PriceCNY            int    `json:"priceCny"`
-	CosmeticCoinsCost   int    `json:"cosmeticCoinsCost"`
-	ZeroPayToWin        bool   `json:"zeroPayToWin"`
-	ApplicablePlatforms string `json:"applicablePlatforms"` // all | pc_console | minigame_mobile
-	ShareableInRoom     bool   `json:"shareableInRoom"`
-	PreviewAssetID      string `json:"previewAssetId,omitempty"`
+	ItemID              string   `json:"itemId"`
+	Category            string   `json:"category"` // theme | tower_skin | avatar_frame | title | banner | mvp_action | chat_bubble | emote_pack | bundle | dlc_pack | ad_free_card | journey_pass
+	Name                string   `json:"name"`
+	Description         string   `json:"description"`
+	PriceCNY            int      `json:"priceCny"`
+	OriginalPriceCNY    int      `json:"originalPriceCny,omitempty"`
+	BundleDiscountPct   int      `json:"bundleDiscountPct,omitempty"`
+	BundleItemIDs       []string `json:"bundleItemIds,omitempty"`
+	CosmeticCoinsCost   int      `json:"cosmeticCoinsCost"`
+	CombatBonus         int      `json:"combatBonus"` // 硬红线约束：全目录永久为 0，绝不卖数值
+	ZeroPayToWin        bool     `json:"zeroPayToWin"`
+	ApplicablePlatforms string   `json:"applicablePlatforms"` // all | pc_console | minigame_mobile
+	ShareableInRoom     bool     `json:"shareableInRoom"`
+	PreviewAssetID      string   `json:"previewAssetId,omitempty"`
+}
+
+type CosmeticGiftRecord struct {
+	FromPlayerID string `json:"fromPlayerId"`
+	FromNickname string `json:"fromNickname"`
+	ItemID       string `json:"itemId"`
+	ItemName     string `json:"itemName"`
+	Message      string `json:"message"`
+	SentAtUnix   int64  `json:"sentAtUnix"`
 }
 
 type JourneyTier struct {
@@ -27,24 +40,54 @@ type JourneyTier struct {
 }
 
 type PlayerCommerceProfile struct {
-	PlayerID            string   `json:"playerId"`
-	Nickname            string   `json:"nickname"`
-	CosmeticCoins       int      `json:"cosmeticCoins"`
-	OwnedItems          []string `json:"ownedItems"`
-	EquippedTheme       string   `json:"equippedTheme"`
-	EquippedTowerSkin   string   `json:"equippedTowerSkin"`
-	EquippedFrame       string   `json:"equippedFrame"`
-	EquippedTitle       string   `json:"equippedTitle"`
-	EquippedBanner      string   `json:"equippedBanner"`
-	ShareThemeInRoom    bool     `json:"shareThemeInRoom"`
-	AdFreeForever       bool     `json:"adFreeForever"`
-	JourneyPassOwned    bool     `json:"journeyPassOwned"`
-	JourneyXP           int      `json:"journeyXp"`
-	JourneyLevel        int      `json:"journeyLevel"`
-	ClaimedFreeTiers    []int    `json:"claimedFreeTiers"`
-	ClaimedPassTiers    []int    `json:"claimedPassTiers"`
-	ThemeTrialItemID    string   `json:"themeTrialItemId,omitempty"`
-	ThemeTrialUntilUnix int64    `json:"themeTrialUntilUnix,omitempty"`
+	PlayerID            string               `json:"playerId"`
+	Nickname            string               `json:"nickname"`
+	CosmeticCoins       int                  `json:"cosmeticCoins"`
+	TotalCombatBonus    int                  `json:"totalCombatBonus"` // 硬约束永久为 0
+	OwnedItems          []string             `json:"ownedItems"`
+	EquippedTheme       string               `json:"equippedTheme"`
+	EquippedTowerSkin   string               `json:"equippedTowerSkin"`
+	EquippedFrame       string               `json:"equippedFrame"`
+	EquippedTitle       string               `json:"equippedTitle"`
+	EquippedBanner      string               `json:"equippedBanner"`
+	EquippedMvpAction   string               `json:"equippedMvpAction,omitempty"`
+	EquippedChatBubble  string               `json:"equippedChatBubble,omitempty"`
+	EquippedEmotePack   string               `json:"equippedEmotePack,omitempty"`
+	ShareThemeInRoom    bool                 `json:"shareThemeInRoom"`
+	AdFreeForever       bool                 `json:"adFreeForever"`
+	JourneyPassOwned    bool                 `json:"journeyPassOwned"`
+	JourneyXP           int                  `json:"journeyXp"`
+	JourneyLevel        int                  `json:"journeyLevel"`
+	ClaimedFreeTiers    []int                `json:"claimedFreeTiers"`
+	ClaimedPassTiers    []int                `json:"claimedPassTiers"`
+	GiftsReceived       []CosmeticGiftRecord `json:"giftsReceived,omitempty"`
+	ThemeTrialItemID    string               `json:"themeTrialItemId,omitempty"`
+	ThemeTrialUntilUnix int64                `json:"themeTrialUntilUnix,omitempty"`
+}
+
+type GiftCosmeticRequest struct {
+	TargetPlayerID string `json:"targetPlayerId"`
+	TargetNickname string `json:"targetNickname,omitempty"`
+	ItemID         string `json:"itemId"`
+	Message        string `json:"message,omitempty"`
+}
+
+type GiftCosmeticResponse struct {
+	Ok             bool   `json:"ok"`
+	Error          string `json:"error,omitempty"`
+	ItemID         string `json:"itemId,omitempty"`
+	TargetPlayerID string `json:"targetPlayerId,omitempty"`
+	CombatBonus    int    `json:"combatBonus"` // 永远为 0
+	Message        string `json:"message,omitempty"`
+}
+
+type QuickEmotePayload struct {
+	SenderID   string `json:"senderId,omitempty"`
+	SenderName string `json:"senderName,omitempty"`
+	AvatarID   string `json:"avatarId,omitempty"`
+	EmoteID    string `json:"emoteId"` // fortune | cheer | thunder_water | salute
+	Label      string `json:"label,omitempty"`
+	SentAtUnix int64  `json:"sentAtUnix,omitempty"`
 }
 
 type ProfileCommerceResponse struct {
@@ -259,9 +302,65 @@ func DefaultFairCommerceCatalog() []CosmeticCatalogItem {
 			Name:                "国风新春招财扩展包（PC / 主机 DLC）",
 			Description:         "专为买断制 PC/主机端打造的超值内容外观合集：一次性解锁招财迎春主题、招财头像框、招财战旗与醒狮爆竹塔效。",
 			PriceCNY:            18,
+			OriginalPriceCNY:    38,
+			BundleDiscountPct:   52,
+			BundleItemIDs:       []string{"theme_spring_festival", "frame_spring_fortune", "banner_spring_gold", "tower_skin_lion_fire"},
 			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
 			ZeroPayToWin:        true,
 			ApplicablePlatforms: "pc_console",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_login_bg",
+		},
+		{
+			ItemID:              "mvp_spring_salute",
+			Category:            "mvp_action",
+			Name:                "MVP 结算动作：拱手招财礼",
+			Description:         "守城或演武凯旋时展示道家 Q 版新春拱手纳福结算礼（0 数值加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   120,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "spring_defense_victory_banner",
+		},
+		{
+			ItemID:              "bubble_spring_cloud",
+			Category:            "chat_bubble",
+			Name:                "聊天气泡：祥云红绸宣纸框",
+			Description:         "联机公屏发言专属祥云红绸装饰气泡（0 数值加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   100,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "spring_panel_main",
+		},
+		{
+			ItemID:              "emote_taoist_fest",
+			Category:            "emote_pack",
+			Name:                "联机快捷表情包：道家招财拜年组",
+			Description:         "含「招财进宝」「稳住阵脚」「雷水联动」「大吉大利」4 枚联机快捷道家表情（0 数值加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   100,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "spring_treasury_badge",
+		},
+		{
+			ItemID:              "bundle_spring_full",
+			Category:            "bundle",
+			Name:                "招财迎春全套外观组合包（64折优惠）",
+			Description:         "明码标价立省 36%！一次性打包招财主题+金框+战旗+拱手MVP+祥云气泡+招财表情包，全项 combat_bonus=0。",
+			PriceCNY:            28,
+			OriginalPriceCNY:    44,
+			BundleDiscountPct:   36,
+			BundleItemIDs:       []string{"theme_spring_festival", "frame_spring_fortune", "banner_spring_gold", "mvp_spring_salute", "bubble_spring_cloud", "emote_taoist_fest"},
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
 			ShareableInRoom:     true,
 			PreviewAssetID:      "spring_login_bg",
 		},
