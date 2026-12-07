@@ -60,9 +60,18 @@ type PlayerCommerceProfile struct {
 	JourneyLevel        int                  `json:"journeyLevel"`
 	ClaimedFreeTiers    []int                `json:"claimedFreeTiers"`
 	ClaimedPassTiers    []int                `json:"claimedPassTiers"`
-	GiftsReceived       []CosmeticGiftRecord `json:"giftsReceived,omitempty"`
-	ThemeTrialItemID    string               `json:"themeTrialItemId,omitempty"`
-	ThemeTrialUntilUnix int64                `json:"themeTrialUntilUnix,omitempty"`
+	GiftsReceived            []CosmeticGiftRecord `json:"giftsReceived,omitempty"`
+	ThemeTrialItemID         string               `json:"themeTrialItemId,omitempty"`
+	ThemeTrialUntilUnix      int64                `json:"themeTrialUntilUnix,omitempty"`
+	SeasonTerm               int                  `json:"seasonTerm"`
+	SeasonPoints             int                  `json:"seasonPoints"`
+	UnlockedSeasonBadges     []string             `json:"unlockedSeasonBadges"`
+	RecallTargetSeasonID     string               `json:"recallTargetSeasonId,omitempty"`
+	RecallPoints             int                  `json:"recallPoints"`
+	FestivalBeastWins        int                  `json:"festivalBeastWins"`
+	FestivalBadgeUnlocked    bool                 `json:"festivalBadgeUnlocked"`
+	RolloverAdWeekStartUnix  int64                `json:"rolloverAdWeekStartUnix"`
+	RolloverAdQuotaRemaining int                  `json:"rolloverAdQuotaRemaining"`
 }
 
 type GiftCosmeticRequest struct {
@@ -99,6 +108,10 @@ type ProfileCommerceResponse struct {
 	Profile                 *PlayerCommerceProfile `json:"profile,omitempty"`
 	Catalog                 []CosmeticCatalogItem  `json:"catalog,omitempty"`
 	JourneyTiers            []JourneyTier          `json:"journeyTiers,omitempty"`
+	ActiveSeason            *ActiveSeasonState     `json:"activeSeason,omitempty"`
+	AllSeasonThemes         []SeasonThemeDef       `json:"allSeasonThemes,omitempty"`
+	RolloverAdMaxPool       int                    `json:"rolloverAdMaxPool"`
+	RolloverAdMaxWeeks      int                    `json:"rolloverAdMaxWeeks"`
 }
 
 type EquipCosmeticRequest struct {
@@ -127,9 +140,11 @@ type VoluntaryRewardedAdResponse struct {
 	Error                string `json:"error,omitempty"`
 	SkippedByAdFreeCard  bool   `json:"skippedByAdFreeCard"`
 	GrantedCosmeticCoins int    `json:"grantedCosmeticCoins"`
-	TrialItemID          string `json:"trialItemId,omitempty"`
-	TrialUntilUnix       int64  `json:"trialUntilUnix,omitempty"`
-	Message              string `json:"message,omitempty"`
+	TrialItemID            string `json:"trialItemId,omitempty"`
+	TrialUntilUnix         int64  `json:"trialUntilUnix,omitempty"`
+	RolloverQuotaRemaining int    `json:"rolloverQuotaRemaining"`
+	RolloverQuotaMax       int    `json:"rolloverQuotaMax"`
+	Message                string `json:"message,omitempty"`
 }
 
 // CityDefenseSynergy 城建布局对协同守城的真实战术联动（仅作用于协防，PvP 演武统一公平归一化）

@@ -59,23 +59,44 @@ type pMsgGift struct {
 	req        domain.GiftCosmeticRequest
 	reply      chan domain.GiftCosmeticResponse
 }
+type pMsgBattleProgress struct {
+	playerID string
+	nickname string
+	mode     string
+	victory  bool
+	done     chan struct{}
+}
+type pMsgSetRecall struct {
+	playerID       string
+	nickname       string
+	targetSeasonID string
+	reply          chan domain.ProfileCommerceResponse
+}
+type pMsgSetClock struct {
+	fn   func() time.Time
+	done chan struct{}
+}
 type pMsgStop struct{ done chan struct{} }
 
-func (pMsgGet) isProfileMsg()        {}
-func (pMsgEquip) isProfileMsg()      {}
-func (pMsgUnlock) isProfileMsg()     {}
-func (pMsgGrantXP) isProfileMsg()    {}
-func (pMsgClaimTier) isProfileMsg()  {}
-func (pMsgRewardedAd) isProfileMsg() {}
-func (pMsgGift) isProfileMsg()       {}
-func (pMsgStop) isProfileMsg()       {}
+func (pMsgGet) isProfileMsg()            {}
+func (pMsgEquip) isProfileMsg()          {}
+func (pMsgUnlock) isProfileMsg()         {}
+func (pMsgGrantXP) isProfileMsg()        {}
+func (pMsgClaimTier) isProfileMsg()      {}
+func (pMsgRewardedAd) isProfileMsg()     {}
+func (pMsgGift) isProfileMsg()           {}
+func (pMsgBattleProgress) isProfileMsg() {}
+func (pMsgSetRecall) isProfileMsg()      {}
+func (pMsgSetClock) isProfileMsg()       {}
+func (pMsgStop) isProfileMsg()           {}
 
-// ProfileActor 独立单协程串行维护玩家纯外观、永不过期游历通行证与免广告特权，杜绝并发竞态与双花
+// ProfileActor 独立单协程串行维护玩家纯外观、永不过期游历、多季自动循环/往季徽章追忆与 3 周滚存蓄水池
 type ProfileActor struct {
 	inbox     chan profileMsg
 	stopped   chan struct{}
 	stopOnce  sync.Once
 	storePath string
+	nowFunc   func() time.Time
 
 	profiles map[string]*domain.PlayerCommerceProfile
 }
@@ -85,11 +106,29 @@ func NewProfileActor(storePath string) *ProfileActor {
 		inbox:     make(chan profileMsg, 128),
 		stopped:   make(chan struct{}),
 		storePath: strings.TrimSpace(storePath),
+		nowFunc:   time.Now,
 		profiles:  make(map[string]*domain.PlayerCommerceProfile),
 	}
 	p.loadFromDisk()
 	go p.loop()
 	return p
+}
+
+func (p *ProfileActor) now() time.Time {
+	if p.nowFunc != nil {
+		return p.nowFunc()
+	}
+	return time.Now()
+}
+
+func (p *ProfileActor) SetNowFunc(fn func() time.Time) {
+	done := make(chan struct{})
+	if p.send(pMsgSetClock{fn: fn, done: done}) {
+		select {
+		case <-done:
+		case <-p.stopped:
+		}
+	}
 }
 
 func (p *ProfileActor) send(msg profileMsg) bool {
@@ -127,14 +166,24 @@ func (p *ProfileActor) GetProfile(playerID, nickname string) domain.PlayerCommer
 
 func (p *ProfileActor) BuildCommerceResponse(playerID, nickname string) domain.ProfileCommerceResponse {
 	prof := p.GetProfile(playerID, nickname)
+	return p.buildCommerceResp(&prof)
+}
+
+func (p *ProfileActor) buildCommerceResp(prof *domain.PlayerCommerceProfile) domain.ProfileCommerceResponse {
+	cp := cloneProfile(prof)
+	active := domain.ResolveActiveSeason(p.now())
 	return domain.ProfileCommerceResponse{
 		Ok:                      true,
 		ZeroPayToWinGuaranteed:  true,
 		NeverExpiresPass:        true,
 		NoForcedInterstitialAds: true,
-		Profile:                 &prof,
+		Profile:                 &cp,
 		Catalog:                 domain.DefaultFairCommerceCatalog(),
 		JourneyTiers:            domain.DefaultEvergreenJourneyTiers(),
+		ActiveSeason:            &active,
+		AllSeasonThemes:         domain.AllSeasonThemes(),
+		RolloverAdMaxPool:       domain.RolloverAdMaxPool,
+		RolloverAdMaxWeeks:      domain.RolloverAdMaxWeeks,
 	}
 }
 
@@ -216,6 +265,32 @@ func (p *ProfileActor) GiftCosmetic(senderID, senderName string, req domain.Gift
 	}
 }
 
+func (p *ProfileActor) RecordBattleProgress(playerID, nickname, mode string, victory bool) {
+	if strings.TrimSpace(playerID) == "" || playerID == "system" {
+		return
+	}
+	done := make(chan struct{})
+	if p.send(pMsgBattleProgress{playerID: playerID, nickname: nickname, mode: mode, victory: victory, done: done}) {
+		select {
+		case <-done:
+		case <-p.stopped:
+		}
+	}
+}
+
+func (p *ProfileActor) SetRecallTarget(playerID, nickname, targetSeasonID string) domain.ProfileCommerceResponse {
+	ch := make(chan domain.ProfileCommerceResponse, 1)
+	if !p.send(pMsgSetRecall{playerID: playerID, nickname: nickname, targetSeasonID: targetSeasonID, reply: ch}) {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "profile service stopped"}
+	}
+	select {
+	case v := <-ch:
+		return v
+	case <-p.stopped:
+		return domain.ProfileCommerceResponse{Ok: false, Error: "profile service stopped"}
+	}
+}
+
 func (p *ProfileActor) loop() {
 	defer close(p.stopped)
 	for raw := range p.inbox {
@@ -244,6 +319,18 @@ func (p *ProfileActor) loop() {
 			m.reply <- p.handleRewardedAd(m)
 		case pMsgGift:
 			m.reply <- p.handleGift(m)
+		case pMsgBattleProgress:
+			p.handleBattleProgress(m)
+			close(m.done)
+		case pMsgSetRecall:
+			m.reply <- p.handleSetRecall(m)
+		case pMsgSetClock:
+			if m.fn != nil {
+				p.nowFunc = m.fn
+			} else {
+				p.nowFunc = time.Now
+			}
+			close(m.done)
 		case pMsgStop:
 			p.persistToDisk()
 			close(m.done)
@@ -261,26 +348,46 @@ func (p *ProfileActor) ensureProfile(playerID, nickname string) *domain.PlayerCo
 		if strings.TrimSpace(nickname) != "" {
 			prof.Nickname = nickname
 		}
+		p.syncSeasonAndRollover(prof)
 		return prof
 	}
 	if strings.TrimSpace(nickname) == "" {
 		nickname = "云间城主"
 	}
 	prof := &domain.PlayerCommerceProfile{
-		PlayerID:          id,
-		Nickname:          nickname,
-		CosmeticCoins:     120, // 新城主见面礼：福禄纪念币，可免费体验外观直购
-		OwnedItems:        []string{"theme_classic", "theme_spring_festival", "tower_skin_default", "frame_default"},
-		EquippedTheme:     "theme_spring_festival",
-		EquippedTowerSkin: "tower_skin_default",
-		EquippedFrame:     "frame_default",
-		ShareThemeInRoom:  true,
-		JourneyLevel:      0,
-		ClaimedFreeTiers:  []int{},
-		ClaimedPassTiers:  []int{},
+		PlayerID:             id,
+		Nickname:             nickname,
+		CosmeticCoins:        120, // 新城主见面礼：福禄纪念币，可免费体验外观直购
+		OwnedItems:           []string{"theme_classic", "theme_spring_festival", "tower_skin_default", "frame_default"},
+		EquippedTheme:        "theme_spring_festival",
+		EquippedTowerSkin:    "tower_skin_default",
+		EquippedFrame:        "frame_default",
+		ShareThemeInRoom:     true,
+		JourneyLevel:         0,
+		ClaimedFreeTiers:     []int{},
+		ClaimedPassTiers:     []int{},
+		UnlockedSeasonBadges: []string{},
 	}
+	p.syncSeasonAndRollover(prof)
 	p.profiles[id] = prof
 	return prof
+}
+
+// syncSeasonAndRollover 按权威时钟刷新当届轻进度与 3 周滚存蓄水池（永久徽章永不收回，零每日打卡清零）
+func (p *ProfileActor) syncSeasonAndRollover(prof *domain.PlayerCommerceProfile) {
+	now := p.now()
+	active := domain.ResolveActiveSeason(now)
+	if prof.SeasonTerm < active.SeasonTerm {
+		prof.SeasonTerm = active.SeasonTerm
+		prof.SeasonPoints = 0
+	}
+	if prof.UnlockedSeasonBadges == nil {
+		prof.UnlockedSeasonBadges = []string{}
+	}
+	wStart, rem := domain.ResolveRolloverAdQuota(prof.RolloverAdWeekStartUnix, prof.RolloverAdQuotaRemaining, now)
+	prof.RolloverAdWeekStartUnix = wStart
+	prof.RolloverAdQuotaRemaining = rem
+	prof.TotalCombatBonus = 0
 }
 
 func (p *ProfileActor) handleEquip(m pMsgEquip) domain.ProfileCommerceResponse {
@@ -317,16 +424,7 @@ func (p *ProfileActor) handleEquip(m pMsgEquip) domain.ProfileCommerceResponse {
 	}
 	prof.TotalCombatBonus = 0 // 强约束：装备任何外观后战力加成恒为 0
 	p.persistToDisk()
-	cp := cloneProfile(prof)
-	return domain.ProfileCommerceResponse{
-		Ok:                      true,
-		ZeroPayToWinGuaranteed:  true,
-		NeverExpiresPass:        true,
-		NoForcedInterstitialAds: true,
-		Profile:                 &cp,
-		Catalog:                 domain.DefaultFairCommerceCatalog(),
-		JourneyTiers:            domain.DefaultEvergreenJourneyTiers(),
-	}
+	return p.buildCommerceResp(prof)
 }
 
 func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse {
@@ -366,16 +464,7 @@ func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse
 		prof.TotalCombatBonus = 0
 		p.persistToDisk()
 	}
-	cp := cloneProfile(prof)
-	return domain.ProfileCommerceResponse{
-		Ok:                      true,
-		ZeroPayToWinGuaranteed:  true,
-		NeverExpiresPass:        true,
-		NoForcedInterstitialAds: true,
-		Profile:                 &cp,
-		Catalog:                 domain.DefaultFairCommerceCatalog(),
-		JourneyTiers:            domain.DefaultEvergreenJourneyTiers(),
-	}
+	return p.buildCommerceResp(prof)
 }
 
 func (p *ProfileActor) handleClaimTier(m pMsgClaimTier) domain.ProfileCommerceResponse {
@@ -421,16 +510,92 @@ func (p *ProfileActor) handleClaimTier(m pMsgClaimTier) domain.ProfileCommerceRe
 		}
 	}
 	p.persistToDisk()
-	cp := cloneProfile(prof)
-	return domain.ProfileCommerceResponse{
-		Ok:                      true,
-		ZeroPayToWinGuaranteed:  true,
-		NeverExpiresPass:        true,
-		NoForcedInterstitialAds: true,
-		Profile:                 &cp,
-		Catalog:                 domain.DefaultFairCommerceCatalog(),
-		JourneyTiers:            domain.DefaultEvergreenJourneyTiers(),
+	return p.buildCommerceResp(prof)
+}
+
+func (p *ProfileActor) handleBattleProgress(m pMsgBattleProgress) {
+	prof := p.ensureProfile(m.playerID, m.nickname)
+	xp := 35
+	coins := 15
+	seasonPts := 1
+	if m.victory {
+		xp = 80
+		coins = 35
+		seasonPts = 3
 	}
+	prof.JourneyXP += xp
+	prof.JourneyLevel = computeJourneyLevel(prof.JourneyXP)
+	prof.CosmeticCoins += coins
+
+	// 1. 瑞兽迎春累计 3 胜目标（零体力、零每日次数上限、随时打完永久领徽章）
+	if strings.EqualFold(strings.TrimSpace(m.mode), "festival_beast") && m.victory {
+		prof.FestivalBeastWins++
+		if prof.FestivalBeastWins >= domain.FestivalBeastTargetWins {
+			prof.FestivalBadgeUnlocked = true
+			if !containsString(prof.UnlockedSeasonBadges, domain.FestivalBeastBadgeID) {
+				prof.UnlockedSeasonBadges = append(prof.UnlockedSeasonBadges, domain.FestivalBeastBadgeID)
+			}
+		}
+	}
+
+	// 2. 多季自动循环轻进度（12 点无每日上限）+ 满级后自动「往季永久徽章追忆」（消除绝版焦虑）
+	active := domain.ResolveActiveSeason(p.now())
+	overflow := 0
+	if prof.SeasonPoints < active.GoalPoints {
+		need := active.GoalPoints - prof.SeasonPoints
+		if seasonPts >= need {
+			prof.SeasonPoints = active.GoalPoints
+			overflow = seasonPts - need
+		} else {
+			prof.SeasonPoints += seasonPts
+		}
+		if prof.SeasonPoints >= active.GoalPoints && !containsString(prof.UnlockedSeasonBadges, active.Theme.BadgeID) {
+			prof.UnlockedSeasonBadges = append(prof.UnlockedSeasonBadges, active.Theme.BadgeID)
+		}
+	} else {
+		overflow = seasonPts
+	}
+
+	if overflow > 0 {
+		targetTheme, ok := domain.LookupSeasonTheme(prof.RecallTargetSeasonID)
+		if !ok || containsString(prof.UnlockedSeasonBadges, targetTheme.BadgeID) {
+			prof.RecallTargetSeasonID = ""
+			for _, th := range domain.AllSeasonThemes() {
+				if !containsString(prof.UnlockedSeasonBadges, th.BadgeID) {
+					prof.RecallTargetSeasonID = th.SeasonID
+					targetTheme = th
+					ok = true
+					break
+				}
+			}
+		}
+		if ok && prof.RecallTargetSeasonID != "" {
+			prof.RecallPoints += overflow
+			if prof.RecallPoints >= targetTheme.GoalPoints {
+				prof.RecallPoints -= targetTheme.GoalPoints
+				if !containsString(prof.UnlockedSeasonBadges, targetTheme.BadgeID) {
+					prof.UnlockedSeasonBadges = append(prof.UnlockedSeasonBadges, targetTheme.BadgeID)
+				}
+				prof.RecallTargetSeasonID = ""
+			}
+		}
+	}
+	prof.TotalCombatBonus = 0
+	p.persistToDisk()
+}
+
+func (p *ProfileActor) handleSetRecall(m pMsgSetRecall) domain.ProfileCommerceResponse {
+	prof := p.ensureProfile(m.playerID, m.nickname)
+	target, ok := domain.LookupSeasonTheme(m.targetSeasonID)
+	if !ok {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "未知的往季主题编号"}
+	}
+	if containsString(prof.UnlockedSeasonBadges, target.BadgeID) {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "已永久拥有该季纪念徽章，请选择其他未解锁往季主题"}
+	}
+	prof.RecallTargetSeasonID = target.SeasonID
+	p.persistToDisk()
+	return p.buildCommerceResp(prof)
 }
 
 func (p *ProfileActor) handleRewardedAd(m pMsgRewardedAd) domain.VoluntaryRewardedAdResponse {
@@ -438,29 +603,45 @@ func (p *ProfileActor) handleRewardedAd(m pMsgRewardedAd) domain.VoluntaryReward
 	placement := strings.ToLower(strings.TrimSpace(m.req.Placement))
 	skipped := prof.AdFreeForever
 
+	if prof.RolloverAdQuotaRemaining <= 0 {
+		return domain.VoluntaryRewardedAdResponse{
+			Ok:                     false,
+			Error:                  "本周滚动蓄水池自愿激励额度已用完（每周一自动补充 +14，最多滚存 3 周 42 次，绝无每日打卡清零）",
+			RolloverQuotaRemaining: 0,
+			RolloverQuotaMax:       domain.RolloverAdMaxPool,
+		}
+	}
+
 	switch placement {
 	case "blessing_reroll":
-		msg := "已登记纯自愿激励权益：本局守城可免费重随二选一祝福 1 次（0 数值售卖）。"
+		prof.RolloverAdQuotaRemaining--
+		p.persistToDisk()
+		msg := fmt.Sprintf("已登记纯自愿激励权益：本局守城可免费重随祝福 1 次（蓄水池剩余 %d/%d）。", prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		if skipped {
-			msg = "永久免广告特权卡生效：已免观看广告直接获得本局祝福重随！"
+			msg = fmt.Sprintf("永久免广告特权卡生效：免广告直接获得祝福重随（蓄水池剩余 %d/%d）！", prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		}
 		return domain.VoluntaryRewardedAdResponse{
-			Ok:                  true,
-			SkippedByAdFreeCard: skipped,
-			Message:             msg,
+			Ok:                     true,
+			SkippedByAdFreeCard:    skipped,
+			RolloverQuotaRemaining: prof.RolloverAdQuotaRemaining,
+			RolloverQuotaMax:       domain.RolloverAdMaxPool,
+			Message:                msg,
 		}
 	case "cosmetic_coin_bonus":
+		prof.RolloverAdQuotaRemaining--
 		prof.CosmeticCoins += 40
 		p.persistToDisk()
-		msg := "纯自愿激励奖励已发放：福禄纪念币 +40（仅用于兑换纯外观）。"
+		msg := fmt.Sprintf("纯自愿激励奖励已发放：福禄纪念币 +40（蓄水池剩余 %d/%d，每周自动滚存最多 3 周）。", prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		if skipped {
-			msg = "永久免广告特权卡生效：免广告直接领取福禄纪念币 +40！"
+			msg = fmt.Sprintf("永久免广告特权卡生效：免广告直接领取福禄纪念币 +40（蓄水池剩余 %d/%d）！", prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		}
 		return domain.VoluntaryRewardedAdResponse{
-			Ok:                   true,
-			SkippedByAdFreeCard:  skipped,
-			GrantedCosmeticCoins: 40,
-			Message:              msg,
+			Ok:                     true,
+			SkippedByAdFreeCard:    skipped,
+			GrantedCosmeticCoins:   40,
+			RolloverQuotaRemaining: prof.RolloverAdQuotaRemaining,
+			RolloverQuotaMax:       domain.RolloverAdMaxPool,
+			Message:                msg,
 		}
 	case "theme_trial_24h":
 		target := strings.TrimSpace(m.req.TargetItemID)
@@ -470,20 +651,23 @@ func (p *ProfileActor) handleRewardedAd(m pMsgRewardedAd) domain.VoluntaryReward
 		if _, ok := domain.LookupCatalogItem(target); !ok {
 			return domain.VoluntaryRewardedAdResponse{Ok: false, Error: "试穿外观编号无效"}
 		}
-		until := time.Now().Add(24 * time.Hour).Unix()
+		prof.RolloverAdQuotaRemaining--
+		until := p.now().Add(24 * time.Hour).Unix()
 		prof.ThemeTrialItemID = target
 		prof.ThemeTrialUntilUnix = until
 		p.persistToDisk()
-		msg := fmt.Sprintf("已开启外观【%s】24 小时免费试穿！", target)
+		msg := fmt.Sprintf("已开启外观【%s】24 小时免费试穿（蓄水池剩余 %d/%d）！", target, prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		if skipped {
-			msg = fmt.Sprintf("永久免广告特权卡生效：免广告直接开启【%s】24 小时试穿！", target)
+			msg = fmt.Sprintf("永久免广告特权卡生效：免广告直接开启【%s】24 小时试穿（蓄水池剩余 %d/%d）！", target, prof.RolloverAdQuotaRemaining, domain.RolloverAdMaxPool)
 		}
 		return domain.VoluntaryRewardedAdResponse{
-			Ok:                  true,
-			SkippedByAdFreeCard: skipped,
-			TrialItemID:         target,
-			TrialUntilUnix:      until,
-			Message:             msg,
+			Ok:                     true,
+			SkippedByAdFreeCard:    skipped,
+			TrialItemID:            target,
+			TrialUntilUnix:         until,
+			RolloverQuotaRemaining: prof.RolloverAdQuotaRemaining,
+			RolloverQuotaMax:       domain.RolloverAdMaxPool,
+			Message:                msg,
 		}
 	default:
 		return domain.VoluntaryRewardedAdResponse{Ok: false, Error: "不支持的激励场景（严禁插屏与数值广告）"}
@@ -634,5 +818,6 @@ func cloneProfile(src *domain.PlayerCommerceProfile) domain.PlayerCommerceProfil
 	cp.ClaimedFreeTiers = append([]int(nil), src.ClaimedFreeTiers...)
 	cp.ClaimedPassTiers = append([]int(nil), src.ClaimedPassTiers...)
 	cp.GiftsReceived = append([]domain.CosmeticGiftRecord(nil), src.GiftsReceived...)
+	cp.UnlockedSeasonBadges = append([]string(nil), src.UnlockedSeasonBadges...)
 	return cp
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"city_node/internal/actor"
 	"city_node/internal/auth"
@@ -65,16 +66,21 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/profile/journey/claim", s.handleProfileClaimJourney)
 	s.mux.HandleFunc("/api/v1/profile/rewarded-ad", s.handleProfileRewardedAd)
 	s.mux.HandleFunc("/api/v1/profile/gift", s.handleProfileGift)
+	s.mux.HandleFunc("/api/v1/season/current", s.handleSeasonCurrent)
+	s.mux.HandleFunc("/api/v1/profile/season/recall", s.handleProfileSeasonRecall)
 	s.mux.HandleFunc("/api/v1/internal/defense-settle", s.handleDefenseSettle)
 	s.mux.HandleFunc("/ws/city", s.handleCityWebSocket)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	act := domain.ResolveActiveSeason(time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":      true,
-		"node_id": s.nodeID,
-		"service": "yunjian-city-node",
-		"version": "0.3.0",
+		"ok":          true,
+		"node_id":     s.nodeID,
+		"service":     "yunjian-city-node",
+		"version":     "0.4.0",
+		"season_term": act.SeasonTerm,
+		"season_id":   act.Theme.SeasonID,
 	})
 }
 
@@ -633,6 +639,44 @@ func (s *Server) handleProfileGift(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, code, resp)
 }
 
+func (s *Server) handleSeasonCurrent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, domain.SeasonStatusResponse{
+		Ok:                 true,
+		ActiveSeason:       domain.ResolveActiveSeason(time.Now()),
+		AllSeasonThemes:    domain.AllSeasonThemes(),
+		FestivalTargetWins: domain.FestivalBeastTargetWins,
+		FestivalBadgeID:    domain.FestivalBeastBadgeID,
+		RolloverAdMaxPool:  domain.RolloverAdMaxPool,
+		RolloverAdMaxWeeks: domain.RolloverAdMaxWeeks,
+	})
+}
+
+func (s *Server) handleProfileSeasonRecall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
+		return
+	}
+	var req domain.SetRecallBadgeRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+		return
+	}
+	resp := s.hub.Profiles().SetRecallTarget(claims.PlayerID, claims.Nickname, req.TargetSeasonID)
+	code := http.StatusOK
+	if !resp.Ok {
+		code = http.StatusBadRequest
+	}
+	writeJSON(w, code, resp)
+}
+
 func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -655,19 +699,22 @@ func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := cityActor.ApplyDefenseSettlement(req)
 	if resp.Ok && !resp.Duplicate && s.hub.Profiles() != nil {
-		sum := cityActor.Summary()
-		if sum.OwnerID != "" && sum.OwnerID != "system" {
-			xp := 35
-			coins := 15
-			if req.Victory {
-				xp = 80
-				coins = 35
+		credited := make(map[string]bool)
+		for _, pid := range req.ParticipantIDs {
+			pid = strings.TrimSpace(pid)
+			if pid == "" || pid == "system" || credited[pid] {
+				continue
 			}
-			s.hub.Profiles().GrantJourneyXP(sum.OwnerID, sum.OwnerName, xp, coins)
+			credited[pid] = true
+			s.hub.Profiles().RecordBattleProgress(pid, "", req.Mode, req.Victory)
+		}
+		sum := cityActor.Summary()
+		if sum.OwnerID != "" && sum.OwnerID != "system" && !credited[sum.OwnerID] {
+			s.hub.Profiles().RecordBattleProgress(sum.OwnerID, sum.OwnerName, req.Mode, req.Victory)
 		}
 	}
-	log.Printf("city_node event=defense_settled city_id=%s match_id=%s dup=%t silver=%d honor=%d",
-		req.CityID, req.MatchID, resp.Duplicate, req.RewardSilver, req.RewardHonor)
+	log.Printf("city_node event=defense_settled city_id=%s mode=%s match_id=%s dup=%t silver=%d honor=%d",
+		req.CityID, req.Mode, req.MatchID, resp.Duplicate, req.RewardSilver, req.RewardHonor)
 	writeJSON(w, http.StatusOK, resp)
 }
 

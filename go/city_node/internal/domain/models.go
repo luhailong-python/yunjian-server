@@ -400,8 +400,9 @@ type DefenseSettleRequest struct {
 	WavesCleared int    `json:"wavesCleared"`
 	RewardSilver int64  `json:"rewardSilver"`
 	RewardHonor  int    `json:"rewardHonor"`
-	Headline     string `json:"headline"`
-	Signature    string `json:"signature"`
+	Headline       string   `json:"headline"`
+	ParticipantIDs []string `json:"participantIds,omitempty"`
+	Signature      string   `json:"signature"`
 }
 
 type DefenseSettleResponse struct {
