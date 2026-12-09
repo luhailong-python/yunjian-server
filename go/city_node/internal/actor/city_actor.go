@@ -120,6 +120,13 @@ type neighborCharmResult struct {
 }
 type msgMarkSocial struct{ done chan struct{} }
 type msgSetSharedTheme struct{ themeID string }
+type msgBroadcastCelebration struct {
+	ev   domain.CityCelebrationEvent
+	done chan struct{}
+}
+type msgQuickRepair struct {
+	reply chan int
+}
 type msgDefenseSettle struct {
 	req   domain.DefenseSettleRequest
 	reply chan domain.DefenseSettleResponse
@@ -154,9 +161,11 @@ func (msgCursorMove) isActorMsg()        {}
 func (msgAdjustTreasury) isActorMsg()    {}
 func (msgNeighborAid) isActorMsg()       {}
 func (msgNeighborCharm) isActorMsg()     {}
-func (msgMarkSocial) isActorMsg()        {}
-func (msgSetSharedTheme) isActorMsg()    {}
-func (msgDefenseSettle) isActorMsg()     {}
+func (msgMarkSocial) isActorMsg()           {}
+func (msgSetSharedTheme) isActorMsg()       {}
+func (msgBroadcastCelebration) isActorMsg() {}
+func (msgQuickRepair) isActorMsg()          {}
+func (msgDefenseSettle) isActorMsg()        {}
 func (msgForceTick) isActorMsg()         {}
 func (msgChat) isActorMsg()              {}
 func (msgQuickEmote) isActorMsg()        {}
@@ -200,9 +209,10 @@ type CityActor struct {
 	hasDefenseVictory   bool
 	recentNews          []domain.NewsEvent
 	sessions            map[string]*Session
-	milestonePop500     bool
-	milestonePop1000    bool
-	seq                 int64
+	milestonePop500           bool
+	milestonePop1000          bool
+	milestoneProsperousStreet bool
+	seq                       int64
 	dirty               bool
 }
 
@@ -485,6 +495,29 @@ func (a *CityActor) Snapshot() domain.CitySnapshot {
 	}
 }
 
+func (a *CityActor) BroadcastCelebration(ev domain.CityCelebrationEvent) {
+	done := make(chan struct{})
+	if a.send(msgBroadcastCelebration{ev: ev, done: done}) {
+		select {
+		case <-done:
+		case <-a.stopped:
+		}
+	}
+}
+
+func (a *CityActor) ApplyQuickRepair() int {
+	ch := make(chan int, 1)
+	if !a.send(msgQuickRepair{reply: ch}) {
+		return 0
+	}
+	select {
+	case n := <-ch:
+		return n
+	case <-a.stopped:
+		return 0
+	}
+}
+
 // Stop 幂等停止 Actor 协程（多次调用或关机期并发 Leave 均安全无死锁）
 func (a *CityActor) Stop() {
 	a.stopOnce.Do(func() {
@@ -555,6 +588,29 @@ func (a *CityActor) loop() {
 					a.dirty = true
 					a.persistIfDirty()
 				}
+			case msgBroadcastCelebration:
+				a.publishNews(
+					"全城同乐："+m.ev.Label,
+					fmt.Sprintf("城主【%s】在《%s》燃放《%s》：「%s」——在场道友点击可沾喜气领 %d 两与 %d 纪念币！",
+						m.ev.HostName, a.name, m.ev.Label, m.ev.Greeting, m.ev.SilverReward, m.ev.CoinReward),
+					"illustration-401",
+				)
+				a.broadcast("city_celebration", m.ev)
+				a.dirty = true
+				a.persistIfDirty()
+				close(m.done)
+			case msgQuickRepair:
+				ext := len(a.disasters)
+				if ext > 0 {
+					a.disasters = make(map[string]domain.DisasterInstance)
+					a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
+				}
+				a.stats.Treasury += 500
+				a.publishNews("灾后一键快修完成", fmt.Sprintf("《%s》完成应急抢修（清除 %d 处灾情，拨付修缮款 500 两）。", a.name, ext), "illustration-recovery")
+				a.dirty = true
+				a.persistIfDirty()
+				a.broadcast("city_tick", a.stats)
+				m.reply <- ext
 			case msgDefenseSettle:
 				m.reply <- a.handleDefenseSettle(m.req)
 			case msgForceTick:
@@ -1324,9 +1380,11 @@ func (a *CityActor) handleTick(forced bool) {
 		grown++
 	}
 
-	// 3. 财政结算：按 R/C/I 税率收税，扣除市政维护与债券利息
+	// 3. 财政结算：按 R/C/I 税率收税，叠加「烟火旺街」邻接彩蛋轻奖励，扣除市政维护与债券利息
 	a.recomputeUtilitiesAndStats()
-	var taxIncome int64
+	prosperous := sim.ComputeProsperousStreetCount(a.buildings)
+	a.stats.ProsperousStreets = prosperous
+	var taxIncome int64 = int64(prosperous * 6)
 	var upkeep int64
 	for _, b := range a.buildings {
 		r, ok := domain.LookupBuildingRule(b.AssetID, b.W, b.H)
@@ -1359,7 +1417,11 @@ func (a *CityActor) handleTick(forced bool) {
 	a.stats.Treasury += taxIncome - a.stats.LastUpkeepExpense
 	a.stats.OnlinePlayers = len(a.sessions)
 
-	// 4. 人口里程碑新闻事件与一次性城主晋升里程碑评估
+	// 4. 人口里程碑与「烟火旺街」鲜活彩蛋新闻事件
+	if prosperous > 0 && !a.milestoneProsperousStreet {
+		a.milestoneProsperousStreet = true
+		a.publishNews("烟火旺街初成！", fmt.Sprintf("《%s》出现 %d 户「商居园邻」烟火旺街，商客云集，每轮额外添税银 +%d 两！", a.name, prosperous, prosperous*6), "illustration-worldnews")
+	}
 	if a.stats.Population >= 500 && !a.milestonePop500 {
 		a.milestonePop500 = true
 		a.publishNews("云间新镇初成！", fmt.Sprintf("《%s》常住人口突破 500 人，坊市渐兴！", a.name), "illustration-worldnews")
@@ -1632,6 +1694,11 @@ func (a *CityActor) computeDefenseSynergy() domain.CityDefenseSynergy {
 	if spiritBonus > 0 {
 		tags = append(tags, fmt.Sprintf("地标聚灵：开局灵力+%d", spiritBonus))
 	}
+	roadPath := sim.ExtractDefenseRoadPath(a.buildings, a.width, a.height)
+	landmarkNodes := sim.ExtractDefenseLandmarks(a.buildings)
+	if len(landmarkNodes) > 0 {
+		tags = append(tags, fmt.Sprintf("实体阵眼：%d 处直连战场", len(landmarkNodes)))
+	}
 	return domain.CityDefenseSynergy{
 		PowerCoveragePct: pCov,
 		WaterCoveragePct: wCov,
@@ -1641,6 +1708,8 @@ func (a *CityActor) computeDefenseSynergy() domain.CityDefenseSynergy {
 		StartSpiritBonus: spiritBonus,
 		MaxHpBonus:       hpBonus,
 		SummaryTags:      tags,
+		RoadPath:         roadPath,
+		LandmarkNodes:    landmarkNodes,
 	}
 }
 
@@ -1873,6 +1942,7 @@ type CityHub struct {
 	actors       map[string]*CityActor
 	region       *RegionWorldActor
 	profiles     *ProfileActor
+	workshop     *WorkshopActor
 	store        store.CityStore
 	tickInterval time.Duration
 	seq          int64
@@ -1897,11 +1967,14 @@ func NewCityHub(st store.CityStore, tickInterval time.Duration) (*CityHub, error
 		h.seedDefaultCity()
 	}
 	profilePath := ""
+	workshopPath := ""
 	if fs, ok := st.(*store.FileStore); ok && fs.Dir() != "" {
 		profilePath = filepath.Join(fs.Dir(), "profiles", "profiles.json")
+		workshopPath = filepath.Join(fs.Dir(), "workshop", "puzzles.json")
 	}
 	h.profiles = NewProfileActor(profilePath)
 	h.region = NewRegionWorldActor(h)
+	h.workshop = NewWorkshopActor(h, workshopPath)
 	return h, nil
 }
 
@@ -1911,6 +1984,22 @@ func (h *CityHub) Region() *RegionWorldActor {
 
 func (h *CityHub) Profiles() *ProfileActor {
 	return h.profiles
+}
+
+func (h *CityHub) Workshop() *WorkshopActor {
+	return h.workshop
+}
+
+func (h *CityHub) CountCitiesByOwner(ownerID string) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cnt := 0
+	for _, a := range h.actors {
+		if a.Summary().OwnerID == ownerID {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 func (h *CityHub) seedDefaultCity() {
@@ -1969,6 +2058,9 @@ func (h *CityHub) CreateCity(name, ownerID, ownerName string, width, height int)
 }
 
 func (h *CityHub) Shutdown() {
+	if h.workshop != nil {
+		h.workshop.Stop()
+	}
 	if h.region != nil {
 		h.region.Stop()
 	}

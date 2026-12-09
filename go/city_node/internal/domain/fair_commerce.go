@@ -20,12 +20,14 @@ type CosmeticCatalogItem struct {
 }
 
 type CosmeticGiftRecord struct {
+	GiftID       string `json:"giftId"`
 	FromPlayerID string `json:"fromPlayerId"`
 	FromNickname string `json:"fromNickname"`
 	ItemID       string `json:"itemId"`
 	ItemName     string `json:"itemName"`
 	Message      string `json:"message"`
 	SentAtUnix   int64  `json:"sentAtUnix"`
+	Revoked      bool   `json:"revoked,omitempty"`
 }
 
 type JourneyTier struct {
@@ -50,17 +52,29 @@ type PlayerCommerceProfile struct {
 	EquippedFrame       string               `json:"equippedFrame"`
 	EquippedTitle       string               `json:"equippedTitle"`
 	EquippedBanner      string               `json:"equippedBanner"`
-	EquippedMvpAction   string               `json:"equippedMvpAction,omitempty"`
-	EquippedChatBubble  string               `json:"equippedChatBubble,omitempty"`
-	EquippedEmotePack   string               `json:"equippedEmotePack,omitempty"`
-	ShareThemeInRoom    bool                 `json:"shareThemeInRoom"`
-	AdFreeForever       bool                 `json:"adFreeForever"`
-	JourneyPassOwned    bool                 `json:"journeyPassOwned"`
-	JourneyXP           int                  `json:"journeyXp"`
-	JourneyLevel        int                  `json:"journeyLevel"`
-	ClaimedFreeTiers    []int                `json:"claimedFreeTiers"`
-	ClaimedPassTiers    []int                `json:"claimedPassTiers"`
-	GiftsReceived            []CosmeticGiftRecord `json:"giftsReceived,omitempty"`
+	EquippedMvpAction        string                `json:"equippedMvpAction,omitempty"`
+	EquippedChatBubble       string                `json:"equippedChatBubble,omitempty"`
+	EquippedEmotePack        string                `json:"equippedEmotePack,omitempty"`
+	EquippedLandmarkSkin     string                `json:"equippedLandmarkSkin,omitempty"`
+	EquippedVehicleSkin      string                `json:"equippedVehicleSkin,omitempty"`
+	EquippedWeatherSkin      string                `json:"equippedWeatherSkin,omitempty"`
+	EquippedFormationVfx     string                `json:"equippedFormationVfx,omitempty"`
+	EquippedCursorSkin       string                `json:"equippedCursorSkin,omitempty"`
+	ExtraCitySlots           int                   `json:"extraCitySlots"`
+	ExtraBlueprintSlots      int                   `json:"extraBlueprintSlots"`
+	ShareThemeInRoom         bool                  `json:"shareThemeInRoom"`
+	AdFreeForever            bool                  `json:"adFreeForever"`
+	JourneyPassOwned         bool                  `json:"journeyPassOwned"`
+	JourneyXP                int                   `json:"journeyXp"`
+	JourneyLevel             int                   `json:"journeyLevel"`
+	ClaimedFreeTiers         []int                 `json:"claimedFreeTiers"`
+	ClaimedPassTiers         []int                 `json:"claimedPassTiers"`
+	ActiveJourneyBookID      string                `json:"activeJourneyBookId,omitempty"`
+	JourneyBooks             []JourneyBookProgress `json:"journeyBooks,omitempty"`
+	CelebrationInventory     []CelebrationStock    `json:"celebrationInventory,omitempty"`
+	CelebrationWeekStartUnix int64                 `json:"celebrationWeekStartUnix"`
+	CelebrationWeeklyCoins   int                   `json:"celebrationWeeklyCoins"`
+	GiftsReceived            []CosmeticGiftRecord  `json:"giftsReceived,omitempty"`
 	ThemeTrialItemID         string               `json:"themeTrialItemId,omitempty"`
 	ThemeTrialUntilUnix      int64                `json:"themeTrialUntilUnix,omitempty"`
 	SeasonTerm               int                  `json:"seasonTerm"`
@@ -84,6 +98,7 @@ type GiftCosmeticRequest struct {
 type GiftCosmeticResponse struct {
 	Ok             bool   `json:"ok"`
 	Error          string `json:"error,omitempty"`
+	GiftID         string `json:"giftId,omitempty"`
 	ItemID         string `json:"itemId,omitempty"`
 	TargetPlayerID string `json:"targetPlayerId,omitempty"`
 	CombatBonus    int    `json:"combatBonus"` // 永远为 0
@@ -108,6 +123,9 @@ type ProfileCommerceResponse struct {
 	Profile                 *PlayerCommerceProfile `json:"profile,omitempty"`
 	Catalog                 []CosmeticCatalogItem  `json:"catalog,omitempty"`
 	JourneyTiers            []JourneyTier          `json:"journeyTiers,omitempty"`
+	JourneyBooks            []JourneyBookDef       `json:"journeyBooks,omitempty"`
+	SeriesBundles           []CosmeticSeriesOffer  `json:"seriesBundles,omitempty"`
+	CommercePolicy          PlatformCommercePolicy `json:"commercePolicy"`
 	ActiveSeason            *ActiveSeasonState     `json:"activeSeason,omitempty"`
 	AllSeasonThemes         []SeasonThemeDef       `json:"allSeasonThemes,omitempty"`
 	RolloverAdMaxPool       int                    `json:"rolloverAdMaxPool"`
@@ -126,8 +144,9 @@ type UnlockCommerceItemRequest struct {
 }
 
 type ClaimJourneyTierRequest struct {
-	Tier  int    `json:"tier"`
-	Track string `json:"track"` // free | pass
+	BookID string `json:"bookId,omitempty"` // 缺省则操作当前在研书目（向后兼容旧客户端）
+	Tier   int    `json:"tier"`
+	Track  string `json:"track"` // free | pass
 }
 
 type VoluntaryRewardedAdRequest struct {
@@ -149,14 +168,16 @@ type VoluntaryRewardedAdResponse struct {
 
 // CityDefenseSynergy 城建布局对协同守城的真实战术联动（仅作用于协防，PvP 演武统一公平归一化）
 type CityDefenseSynergy struct {
-	PowerCoveragePct int      `json:"powerCoveragePct"`
-	WaterCoveragePct int      `json:"waterCoveragePct"`
-	ThunderHastePct  int      `json:"thunderHastePct"`  // 电厂提升雷霆阵塔攻速 (0..25)
-	WaterSlowPct     int      `json:"waterSlowPct"`     // 水厂/水塔提升寒水减速时长 (0..25)
-	RepairBoostPct   int      `json:"repairBoostPct"`   // 消防署/医馆提升紧急抢修回血 (0..35)
-	StartSpiritBonus int      `json:"startSpiritBonus"` // 府衙/城主府/地标提供开局灵力 (0..60)
-	MaxHpBonus       int      `json:"maxHpBonus"`       // 城建规模提供城防耐久上限 (0..120)
-	SummaryTags      []string `json:"summaryTags"`
+	PowerCoveragePct int                  `json:"powerCoveragePct"`
+	WaterCoveragePct int                  `json:"waterCoveragePct"`
+	ThunderHastePct  int                  `json:"thunderHastePct"`  // 电厂提升雷霆阵塔攻速 (0..25)
+	WaterSlowPct     int                  `json:"waterSlowPct"`     // 水厂/水塔提升寒水减速时长 (0..25)
+	RepairBoostPct   int                  `json:"repairBoostPct"`   // 消防署/医馆提升紧急抢修回血 (0..35)
+	StartSpiritBonus int                  `json:"startSpiritBonus"` // 府衙/城主府/地标提供开局灵力 (0..60)
+	MaxHpBonus       int                  `json:"maxHpBonus"`       // 城建规模提供城防耐久上限 (0..120)
+	SummaryTags      []string             `json:"summaryTags"`
+	RoadPath         []Coord              `json:"roadPath,omitempty"`
+	LandmarkNodes    []BattleLandmarkNode `json:"landmarkNodes,omitempty"`
 }
 
 // CityMilestone 一次性城主晋升里程碑（新手自然引导，绝无每日刷新与打卡逼肝）
@@ -379,10 +400,202 @@ func DefaultFairCommerceCatalog() []CosmeticCatalogItem {
 			ShareableInRoom:     true,
 			PreviewAssetID:      "spring_login_bg",
 		},
+		// ======== 阶段九新增：城池沙盘主舞台外观 / 战局排面 / 整理扩容 / 5期书架 / 全城同乐烟花 / Steam支持者DLC（全项 combatBonus == 0） ========
+		{
+			ItemID:              "landmark_fortune_hall",
+			Category:            "landmark_skin",
+			Name:                "奇观皮肤：聚宝财神殿",
+			Description:         "将城池城主府与奇观外观焕新为红金聚宝财神殿，串门好友与演阵挑战者全屏观赏（0 数值加成）。",
+			PriceCNY:            12,
+			CosmeticCoinsCost:   240,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_treasury_badge",
+		},
+		{
+			ItemID:              "vehicle_lion_parade",
+			Category:            "vehicle_skin",
+			Name:                "路网车马：舞狮招财花车",
+			Description:         "城内路网动态巡游车队化作喜庆舞狮招财花车，全房好友共享观赏（0 数值加成）。",
+			PriceCNY:            12,
+			CosmeticCoinsCost:   220,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_panel_main",
+		},
+		{
+			ItemID:              "weather_lantern_night",
+			Category:            "weather_skin",
+			Name:                "城貌氛围：夜市花灯夜韵",
+			Description:         "为城池披上温暖祥和的花灯夜市光晕氛围，明快护眼、零战力影响。",
+			PriceCNY:            12,
+			CosmeticCoinsCost:   240,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_login_bg",
+		},
+		{
+			ItemID:              "formation_vfx_bagua",
+			Category:            "formation_vfx",
+			Name:                "护城阵纹：八卦招财大阵",
+			Description:         "守城核心脚底铺展金红太极八卦大阵纹，5 分钟战局全队全程可见（0 数值加成）。",
+			PriceCNY:            12,
+			CosmeticCoinsCost:   200,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_defense_victory_banner",
+		},
+		{
+			ItemID:              "cursor_flying_sword",
+			Category:            "cursor_skin",
+			Name:                "联机光标：青冥御剑游标",
+			Description:         "多人共建与放塔时的同屏联机光标化作青冥飞剑拖尾（0 数值加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   120,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "def_tower_thunder",
+		},
+		{
+			ItemID:              "slot_city_deed",
+			Category:            "slot_expand",
+			Name:                "城池地契扩容（+1 座城池存档）",
+			Description:         "免费含 2 座城池，使用地契最多扩至 6 座城池（江南水乡/招财年味/迷宫城随心开，0 战力加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   160,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "panel_main",
+		},
+		{
+			ItemID:              "slot_blueprint_preset",
+			Category:            "slot_expand",
+			Name:                "城防蓝图预设位（+2 方案）",
+			Description:         "免费含 2 套蓝图方案，可扩至 6 套方便随时切换演阵思路（0 数值加成）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   140,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "panel_main",
+		},
+		{
+			ItemID:              "pass_book_thunder_trial",
+			Category:            "journey_pass",
+			Name:                "游历手记·卷二：紫霄雷劫（永不过期）",
+			Description:         "解锁卷二高级纯外观轨（御剑光标+五雷金印+八卦大阵纹），永不下架随时切换在研！",
+			PriceCNY:            18,
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "def_tower_thunder",
+		},
+		{
+			ItemID:              "pass_book_frost_river",
+			Category:            "journey_pass",
+			Name:                "游历手记·卷三：寒江玄水（永不过期）",
+			Description:         "解锁卷三高级纯外观轨（祥云气泡+表情+MVP动作+夜市花灯城貌），永不赛季清零！",
+			PriceCNY:            18,
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "def_tower_water",
+		},
+		{
+			ItemID:              "pass_book_crimson_forge",
+			Category:            "journey_pass",
+			Name:                "游历手记·卷四：丹火炼城（永不过期）",
+			Description:         "解锁卷四高级纯外观轨（舞狮花车+聚宝财神殿+醒狮爆竹塔效），0 数值加成！",
+			PriceCNY:            18,
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "def_tower_fire",
+		},
+		{
+			ItemID:              "pass_book_wuxing_harmony",
+			Category:            "journey_pass",
+			Name:                "游历手记·卷五：五行归元（永不过期）",
+			Description:         "解锁卷五典藏外观轨（阵纹+花灯+财神殿+240纪念币），永久可随时切换积点！",
+			PriceCNY:            18,
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			PreviewAssetID:      "spring_panel_main",
+		},
+		{
+			ItemID:              "celebrate_lantern",
+			Category:            "celebration",
+			Name:                "全城同乐：孔明招财灵灯",
+			Description:         "在自己或好友城池放飞灵灯登报同庆，在场城主可沾喜气领 200 两与 15 纪念币（周封顶防蹲点，0 数值）。",
+			PriceCNY:            2,
+			CosmeticCoinsCost:   40,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_treasury_badge",
+		},
+		{
+			ItemID:              "celebrate_firework",
+			Category:            "celebration",
+			Name:                "全城同乐：迎春庆功烟花",
+			Description:         "在城池燃放全城烟花并登《云间日报》头版，在场好友可领 380 两与 30 纪念币（周封顶 300 币，0 数值）。",
+			PriceCNY:            6,
+			CosmeticCoinsCost:   100,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_defense_victory_banner",
+		},
+		{
+			ItemID:              "celebrate_tea_feast",
+			Category:            "celebration",
+			Name:                "全城同乐：仙茶招财流水席",
+			Description:         "摆下仙茶流水席邀全区城主沾喜气（每人限领 1 次 500 两与 40 纪念币，周封顶防上班，0 数值）。",
+			PriceCNY:            8,
+			CosmeticCoinsCost:   140,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "all",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_panel_main",
+		},
+		{
+			ItemID:              "dlc_founder_mayor",
+			Category:            "dlc_pack",
+			Name:                "开山城主创始支持者典藏包（PC / 主机 DLC）",
+			Description:         "Steam/桌面端透明支持者包：含全套沙盘外观（主题+财神殿+舞狮花车+花灯氛围+八卦阵纹+御剑光标）+ 额外 2 张城池地契（0 战力加成）。",
+			PriceCNY:            48,
+			OriginalPriceCNY:    78,
+			BundleDiscountPct:   38,
+			BundleItemIDs:       []string{"theme_spring_festival", "landmark_fortune_hall", "vehicle_lion_parade", "weather_lantern_night", "formation_vfx_bagua", "cursor_flying_sword"},
+			CosmeticCoinsCost:   0,
+			CombatBonus:         0,
+			ZeroPayToWin:        true,
+			ApplicablePlatforms: "pc_console",
+			ShareableInRoom:     true,
+			PreviewAssetID:      "spring_login_bg",
+		},
 	}
 }
 
-// DefaultEvergreenJourneyTiers 定义 8 阶永不过期游历轨道（零每日打卡，随玩随领）
+// DefaultEvergreenJourneyTiers 定义卷一 6 阶永不过期游历轨道（零每日打卡，第 6 阶改发纪念币不再送穿主推春节主题）
 func DefaultEvergreenJourneyTiers() []JourneyTier {
 	return []JourneyTier{
 		{Tier: 1, RequiredXP: 50, FreeRewardID: "coins_60", FreeRewardLabel: "福禄纪念币 ×60", FreeCosmeticCoins: 60, PassRewardID: "frame_spring_fortune", PassRewardLabel: "招财纳福金框", PassCosmeticCoins: 40},
@@ -390,7 +603,7 @@ func DefaultEvergreenJourneyTiers() []JourneyTier {
 		{Tier: 3, RequiredXP: 220, FreeRewardID: "coins_100", FreeRewardLabel: "福禄纪念币 ×100", FreeCosmeticCoins: 100, PassRewardID: "banner_spring_gold", PassRewardLabel: "招财进宝入场战旗", PassCosmeticCoins: 60},
 		{Tier: 4, RequiredXP: 340, FreeRewardID: "coins_120", FreeRewardLabel: "福禄纪念币 ×120", FreeCosmeticCoins: 120, PassRewardID: "tower_skin_five_thunder", PassRewardLabel: "五雷天师金印塔效", PassCosmeticCoins: 80},
 		{Tier: 5, RequiredXP: 480, FreeRewardID: "coins_150", FreeRewardLabel: "福禄纪念币 ×150", FreeCosmeticCoins: 150, PassRewardID: "tower_skin_lion_fire", PassRewardLabel: "醒狮爆竹焚阵塔效", PassCosmeticCoins: 80},
-		{Tier: 6, RequiredXP: 650, FreeRewardID: "theme_spring_festival", FreeRewardLabel: "招财迎春主题（免费肝出！）", FreeCosmeticCoins: 60, PassRewardID: "coins_200", PassRewardLabel: "福禄纪念币 ×200", PassCosmeticCoins: 200},
+		{Tier: 6, RequiredXP: 650, FreeRewardID: "coins_200", FreeRewardLabel: "青云招财印记 + 福禄纪念币 ×200", FreeCosmeticCoins: 200, PassRewardID: "landmark_fortune_hall", PassRewardLabel: "奇观皮肤：聚宝财神殿 + 200 币", PassCosmeticCoins: 200},
 	}
 }
 

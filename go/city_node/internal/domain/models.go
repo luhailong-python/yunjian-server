@@ -142,6 +142,7 @@ type CityStats struct {
 	LastUpkeepExpense int64        `json:"lastUpkeepExpense"`
 	UnpoweredCount    int          `json:"unpoweredCount"`
 	WateredTileCount  int          `json:"wateredTileCount"`
+	ProsperousStreets int          `json:"prosperousStreets"`
 	Budget            BudgetPolicy `json:"budget"`
 	UnpoweredCoords   []Coord      `json:"unpoweredCoords"`
 	WateredCoords     []Coord      `json:"wateredCoords"`
@@ -402,6 +403,9 @@ type DefenseSettleRequest struct {
 	RewardHonor  int    `json:"rewardHonor"`
 	Headline       string   `json:"headline"`
 	ParticipantIDs []string `json:"participantIds,omitempty"`
+	PuzzleID       string   `json:"puzzleId,omitempty"`
+	IsPuzzleVerify bool     `json:"isPuzzleVerify,omitempty"`
+	SpiritSpent    int      `json:"spiritSpent,omitempty"`
 	Signature      string   `json:"signature"`
 }
 
