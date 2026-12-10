@@ -98,8 +98,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.LoginRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.LoginResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.LoginResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	tok, claims, err := s.tokens.IssueWithAvatar(req.Account, req.Nickname, req.Platform, req.AvatarID)
@@ -141,8 +141,8 @@ func (s *Server) handleCities(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req domain.CreateCityRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, domain.CreateCityResponse{Ok: false, Error: "invalid json body"})
+		if status := decodeLimitedJSON(w, r, &req); status != 0 {
+			writeJSON(w, status, domain.CreateCityResponse{Ok: false, Error: "invalid json body"})
 			return
 		}
 		name := strings.TrimSpace(req.Name)
@@ -426,8 +426,8 @@ func (s *Server) handleTradeOrders(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req domain.CreateTradeOrderRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+		if status := decodeLimitedJSON(w, r, &req); status != 0 {
+			writeJSON(w, status, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
 			return
 		}
 		resp := s.hub.Region().CreateOrder(claims.PlayerID, claims.Nickname, req)
@@ -451,8 +451,8 @@ func (s *Server) handleAcceptTradeOrder(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req domain.AcceptTradeOrderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Region().AcceptOrder(claims.PlayerID, claims.Nickname, req)
@@ -473,8 +473,8 @@ func (s *Server) handleCancelTradeOrder(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req domain.CancelTradeOrderRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.TradeOrderResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Region().CancelOrder(claims.PlayerID, req)
@@ -495,8 +495,8 @@ func (s *Server) handleNeighborAid(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.NeighborAidRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.NeighborAidResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.NeighborAidResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Region().SendNeighborAid(claims.PlayerID, claims.Nickname, req)
@@ -517,8 +517,8 @@ func (s *Server) handleNeighborCharm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.NeighborCharmRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.NeighborCharmResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.NeighborCharmResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Region().SendNeighborCharm(claims.PlayerID, claims.Nickname, req)
@@ -551,8 +551,8 @@ func (s *Server) handleProfileEquip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.EquipCosmeticRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().Equip(claims.PlayerID, claims.Nickname, req)
@@ -582,8 +582,8 @@ func (s *Server) handleProfileUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.UnlockCommerceItemRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().UnlockForPlatform(claims.PlayerID, claims.Nickname, claims.Platform, req)
@@ -604,8 +604,8 @@ func (s *Server) handleProfileSelectJourneyBook(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req domain.SelectJourneyBookRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().SelectJourneyBook(claims.PlayerID, claims.Nickname, req.BookID)
@@ -626,8 +626,8 @@ func (s *Server) handleProfileBuySeries(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req domain.BuySeriesBundleRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().BuySeriesBundle(claims.PlayerID, claims.Nickname, claims.Platform, req)
@@ -648,8 +648,8 @@ func (s *Server) handleProfileClaimJourney(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req domain.ClaimJourneyTierRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().ClaimJourneyTier(claims.PlayerID, claims.Nickname, req)
@@ -670,8 +670,8 @@ func (s *Server) handleProfileRewardedAd(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req domain.VoluntaryRewardedAdRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.VoluntaryRewardedAdResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.VoluntaryRewardedAdResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().RecordVoluntaryRewardedAd(claims.PlayerID, claims.Nickname, req)
@@ -698,8 +698,8 @@ func (s *Server) handleProfileGift(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.GiftCosmeticRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.GiftCosmeticResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.GiftCosmeticResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().GiftCosmeticForPlatform(claims.PlayerID, claims.Nickname, claims.Platform, req)
@@ -715,15 +715,16 @@ func (s *Server) handleProfileRevokeGift(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	if _, ok := s.requireAuth(w, r); !ok {
+	claims, ok := s.requireAuth(w, r)
+	if !ok {
 		return
 	}
 	var req domain.RevokeGiftRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.RevokeGiftResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.RevokeGiftResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
-	resp := s.hub.Profiles().RevokeGift(req)
+	resp := s.hub.Profiles().RevokeGift(claims.PlayerID, req)
 	code := http.StatusOK
 	if !resp.Ok {
 		code = http.StatusBadRequest
@@ -753,8 +754,8 @@ func (s *Server) handleCastCelebration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.CastCelebrationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.CastCelebrationResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.CastCelebrationResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Workshop().CastCelebration(claims.PlayerID, claims.Nickname, req)
@@ -775,8 +776,8 @@ func (s *Server) handleClaimCelebration(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req domain.ClaimCelebrationRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ClaimCelebrationResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ClaimCelebrationResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Workshop().ClaimCelebration(claims.PlayerID, claims.Nickname, req)
@@ -809,8 +810,8 @@ func (s *Server) handleWorkshopPuzzles(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var req domain.CreatePuzzleRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeJSON(w, http.StatusBadRequest, domain.CreatePuzzleResponse{Ok: false, Error: "invalid json body"})
+		if status := decodeLimitedJSON(w, r, &req); status != 0 {
+			writeJSON(w, status, domain.CreatePuzzleResponse{Ok: false, Error: "invalid json body"})
 			return
 		}
 		resp := s.hub.Workshop().CreatePuzzle(claims.PlayerID, claims.Nickname, req)
@@ -834,8 +835,8 @@ func (s *Server) handleWorkshopLikePuzzle(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req domain.LikePuzzleRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.LikePuzzleResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.LikePuzzleResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Workshop().LikePuzzle(claims.PlayerID, req.PuzzleID)
@@ -872,8 +873,8 @@ func (s *Server) handleProfileSeasonRecall(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req domain.SetRecallBadgeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.ProfileCommerceResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	resp := s.hub.Profiles().SetRecallTarget(claims.PlayerID, claims.Nickname, req.TargetSeasonID)
@@ -890,8 +891,8 @@ func (s *Server) handleDefenseSettle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req domain.DefenseSettleRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, domain.DefenseSettleResponse{Ok: false, Error: "invalid json body"})
+	if status := decodeLimitedJSON(w, r, &req); status != 0 {
+		writeJSON(w, status, domain.DefenseSettleResponse{Ok: false, Error: "invalid json body"})
 		return
 	}
 	canonical := fmt.Sprintf("%s|%s|%s|%t|%d|%d|%d", req.MatchID, req.CityID, req.Mode, req.Victory, req.WavesCleared, req.RewardSilver, req.RewardHonor)

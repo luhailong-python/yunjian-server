@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"city_node/internal/domain"
+	"city_node/internal/store"
 )
 
 type profileMsg interface {
@@ -79,8 +79,9 @@ type pMsgGift struct {
 	reply      chan domain.GiftCosmeticResponse
 }
 type pMsgRevokeGift struct {
-	req   domain.RevokeGiftRequest
-	reply chan domain.RevokeGiftResponse
+	callerID string
+	req      domain.RevokeGiftRequest
+	reply    chan domain.RevokeGiftResponse
 }
 type pMsgConsumeCelebration struct {
 	playerID string
@@ -358,9 +359,9 @@ func (p *ProfileActor) GiftCosmeticForPlatform(senderID, senderName, platform st
 	}
 }
 
-func (p *ProfileActor) RevokeGift(req domain.RevokeGiftRequest) domain.RevokeGiftResponse {
+func (p *ProfileActor) RevokeGift(callerID string, req domain.RevokeGiftRequest) domain.RevokeGiftResponse {
 	ch := make(chan domain.RevokeGiftResponse, 1)
-	if !p.send(pMsgRevokeGift{req: req, reply: ch}) {
+	if !p.send(pMsgRevokeGift{callerID: callerID, req: req, reply: ch}) {
 		return domain.RevokeGiftResponse{Ok: false, Error: "profile service stopped"}
 	}
 	select {
@@ -719,6 +720,12 @@ func (p *ProfileActor) handleUnlock(m pMsgUnlock) domain.ProfileCommerceResponse
 	if src == "" {
 		src = "cosmetic_coins"
 	}
+	if src != "cosmetic_coins" && src != "store_direct" && src != "dlc_entitlement" {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "不支持的解锁来源"}
+	}
+	if src == "dlc_entitlement" && item.Category != "dlc_pack" {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "非 DLC 扩展包不支持使用 dlc_entitlement 解锁"}
+	}
 	policy := domain.ResolveCommercePolicy(m.platform)
 	if src != "cosmetic_coins" && !policy.DirectStoreEnabled {
 		return domain.ProfileCommerceResponse{Ok: false, Error: "当前渠道为无版号纯 IAA 合规模式，已关闭真钱直购入口"}
@@ -820,7 +827,14 @@ func (p *ProfileActor) handleSelectBook(m pMsgSelectBook) domain.ProfileCommerce
 func (p *ProfileActor) handleBuySeries(m pMsgBuySeries) domain.ProfileCommerceResponse {
 	prof := p.ensureProfile(m.playerID, m.nickname)
 	policy := domain.ResolveCommercePolicy(m.platform)
-	if !policy.DirectStoreEnabled && strings.ToLower(strings.TrimSpace(m.req.Source)) != "cosmetic_coins" {
+	src := strings.ToLower(strings.TrimSpace(m.req.Source))
+	if src == "" {
+		src = "cosmetic_coins"
+	}
+	if src != "cosmetic_coins" && src != "store_direct" {
+		return domain.ProfileCommerceResponse{Ok: false, Error: "不支持的补齐解锁来源"}
+	}
+	if !policy.DirectStoreEnabled && src != "cosmetic_coins" {
 		return domain.ProfileCommerceResponse{Ok: false, Error: "当前渠道为无版号纯 IAA 合规模式，已关闭真钱直购补齐包"}
 	}
 	var seriesDef *domain.CosmeticSeriesDef
@@ -1188,6 +1202,9 @@ func (p *ProfileActor) handleRevokeGift(m pMsgRevokeGift) domain.RevokeGiftRespo
 	if rec == nil {
 		return domain.RevokeGiftResponse{Ok: false, Error: "未找到该笔赠礼记录"}
 	}
+	if m.callerID == "" || rec.FromPlayerID != m.callerID {
+		return domain.RevokeGiftResponse{Ok: false, Error: "仅原赠礼方或授权管理员可撤销该笔赠礼"}
+	}
 	if rec.Revoked {
 		return domain.RevokeGiftResponse{Ok: false, Error: "该笔赠礼已回收"}
 	}
@@ -1277,18 +1294,46 @@ func (p *ProfileActor) handleCreditCelebration(m pMsgCreditCelebration) celebrat
 	return celebrationCreditRes{granted: granted, used: prof.CelebrationWeeklyCoins, cap: domain.CelebrationWeeklyCoinCap}
 }
 
+const profileStoreSchemaVersion = 1
+
+type profileStoreEnvelope struct {
+	SchemaVersion int                             `json:"schemaVersion"`
+	Profiles      []*domain.PlayerCommerceProfile `json:"profiles"`
+}
+
+func decodeProfileList(raw []byte) ([]*domain.PlayerCommerceProfile, error) {
+	var env profileStoreEnvelope
+	if err := json.Unmarshal(raw, &env); err == nil && (env.SchemaVersion > 0 || env.Profiles != nil) {
+		return env.Profiles, nil
+	}
+	var legacy []*domain.PlayerCommerceProfile
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, err
+	}
+	return legacy, nil
+}
+
 func (p *ProfileActor) loadFromDisk() {
 	if p.storePath == "" {
 		return
 	}
-	raw, err := os.ReadFile(p.storePath)
+	var list []*domain.PlayerCommerceProfile
+	recovered, err := store.ReadFileWithBackup(p.storePath, func(raw []byte) error {
+		decoded, decErr := decodeProfileList(raw)
+		if decErr != nil {
+			return decErr
+		}
+		list = decoded
+		return nil
+	})
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("profile_actor event=load_failed path=%s err=%v", p.storePath, err)
+		}
 		return
 	}
-	var list []*domain.PlayerCommerceProfile
-	if err := json.Unmarshal(raw, &list); err != nil {
-		log.Printf("profile_actor event=load_failed path=%s err=%v", p.storePath, err)
-		return
+	if recovered {
+		log.Printf("profile_actor event=recovered_from_backup path=%s", p.storePath)
 	}
 	for _, prof := range list {
 		if prof != nil && prof.PlayerID != "" {
@@ -1302,23 +1347,20 @@ func (p *ProfileActor) persistToDisk() {
 	if p.storePath == "" {
 		return
 	}
-	dir := filepath.Dir(p.storePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
 	list := make([]*domain.PlayerCommerceProfile, 0, len(p.profiles))
 	for _, prof := range p.profiles {
 		list = append(list, prof)
 	}
-	raw, err := json.MarshalIndent(list, "", "  ")
+	raw, err := json.MarshalIndent(profileStoreEnvelope{
+		SchemaVersion: profileStoreSchemaVersion,
+		Profiles:      list,
+	}, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := p.storePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return
+	if err := store.WriteFileAtomic(p.storePath, raw); err != nil {
+		log.Printf("profile_actor event=persist_failed path=%s err=%v", p.storePath, err)
 	}
-	_ = os.Rename(tmp, p.storePath)
 }
 
 func computeJourneyLevelForBook(def domain.JourneyBookDef, xp int) int {

@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"sort"
 	"sync"
 	"time"
 
@@ -954,6 +955,11 @@ func (a *CityActor) handleBulldoze(s *Session, req domain.BulldozePayload) {
 		a.sendError(s, "EMPTY_TILE", "no building or zone at target tile")
 		return
 	}
+	if b, exists := a.buildings[instID]; exists && b.OwnerID != "zone_growth" {
+		if rule, ruleOk := domain.LookupBuildingRule(b.AssetID, b.W, b.H); ruleOk && rule.BuildCost > 0 {
+			a.stats.Treasury += (rule.BuildCost * 30) / 100
+		}
+	}
 	b, exists := a.buildings[instID]
 	if !exists {
 		delete(a.occupancy, k)
@@ -1338,9 +1344,25 @@ func (a *CityActor) handleTick(forced bool) {
 		a.broadcast("disasters_updated", domain.DisastersUpdatedPayload{Disasters: a.listDisasters()})
 	}
 
-	// 2. 分区 RCI 自动成长：每个 Tick 最多自然生长 2 栋满足（正需求 + 有路可达 + 供电充足）的规划格
+	// 2. 分区 RCI 自动成长：按确定性坐标遍历，每个 Tick 最多自然生长 2 栋满足（正需求 + 有路可达 + 供电达标）的规划格
+	a.recomputeUtilitiesAndStats()
+	wateredSet := make(map[[2]int]bool, len(a.stats.WateredCoords))
+	for _, wc := range a.stats.WateredCoords {
+		wateredSet[[2]int{wc.X, wc.Y}] = true
+	}
+	zoneCoords := make([][2]int, 0, len(a.zones))
+	for coord := range a.zones {
+		zoneCoords = append(zoneCoords, coord)
+	}
+	sort.Slice(zoneCoords, func(i, j int) bool {
+		if zoneCoords[i][1] != zoneCoords[j][1] {
+			return zoneCoords[i][1] < zoneCoords[j][1]
+		}
+		return zoneCoords[i][0] < zoneCoords[j][0]
+	})
 	grown := 0
-	for coord, z := range a.zones {
+	for _, coord := range zoneCoords {
+		z := a.zones[coord]
 		if grown >= 2 {
 			break
 		}
@@ -1350,7 +1372,7 @@ func (a *CityActor) handleTick(forced bool) {
 		if !sim.HasNearbyRoad(coord[0], coord[1], a.width, a.height, a.occupancy, a.buildings) {
 			continue
 		}
-		watered := a.isCoordWatered(coord)
+		watered := wateredSet[coord]
 		assetID, role := sim.PickGrowthAssetForZone(z.ZoneID, watered, a.stats.ServerTick, coord[0], coord[1])
 		if assetID == "" {
 			continue
@@ -1358,7 +1380,7 @@ func (a *CityActor) handleTick(forced bool) {
 		if (role == "R" && a.stats.RciR <= 0) || (role == "C" && a.stats.RciC <= 0) || (role == "I" && a.stats.RciI <= 0) {
 			continue
 		}
-		if a.stats.PowerProduced <= a.stats.PowerDemand {
+		if a.stats.PowerProduced < a.stats.PowerDemand {
 			continue
 		}
 		a.seq++
@@ -1380,8 +1402,7 @@ func (a *CityActor) handleTick(forced bool) {
 		grown++
 	}
 
-	// 3. 财政结算：按 R/C/I 税率收税，叠加「烟火旺街」邻接彩蛋轻奖励，扣除市政维护与债券利息
-	a.recomputeUtilitiesAndStats()
+	// 3. 财政结算：按 R/C/I 税率收税，叠加「烟火旺街」邻接彩蛋轻奖励，按拨款比例计提维护与债券利息，并设防死锁救济下限
 	prosperous := sim.ComputeProsperousStreetCount(a.buildings)
 	a.stats.ProsperousStreets = prosperous
 	var taxIncome int64 = int64(prosperous * 6)
@@ -1407,14 +1428,19 @@ func (a *CityActor) handleTick(forced bool) {
 			}
 			taxIncome += (r.TaxPerTick * mult) / 7
 		}
-		if r.PowerProduced > 0 || r.WaterProduced > 0 || sim.IsRoadAsset(b.AssetID) {
-			upkeep += 3
+		if sim.IsRoadAsset(b.AssetID) {
+			upkeep += int64(maxInt(1, (3*maxInt(25, a.stats.Budget.FundingTransport)+50)/100))
+		} else if r.PowerProduced > 0 || r.WaterProduced > 0 {
+			upkeep += int64(maxInt(1, (3*maxInt(25, a.stats.Budget.FundingServices)+50)/100))
 		}
 	}
 	bondInterest := a.stats.Budget.BondDebt / 200
 	a.stats.LastTaxIncome = taxIncome
 	a.stats.LastUpkeepExpense = upkeep + bondInterest
 	a.stats.Treasury += taxIncome - a.stats.LastUpkeepExpense
+	if a.stats.Treasury < -5000 {
+		a.stats.Treasury = -5000
+	}
 	a.stats.OnlinePlayers = len(a.sessions)
 
 	// 4. 人口里程碑与「烟火旺街」鲜活彩蛋新闻事件
@@ -1557,15 +1583,6 @@ func (a *CityActor) recomputeUtilitiesAndStats() {
 	a.stats.UnpoweredCoords = util.UnpoweredCoords
 	a.stats.WateredCoords = util.WateredCoords
 	a.stats.OnlinePlayers = len(a.sessions)
-}
-
-func (a *CityActor) isCoordWatered(coord [2]int) bool {
-	for _, c := range a.stats.WateredCoords {
-		if c.X == coord[0] && c.Y == coord[1] {
-			return true
-		}
-	}
-	return false
 }
 
 func (a *CityActor) isWaterTile(x, y int) bool {

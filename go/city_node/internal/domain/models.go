@@ -165,6 +165,7 @@ type OnlinePlayer struct {
 }
 
 type CitySnapshot struct {
+	SchemaVersion    int                `json:"schemaVersion,omitempty"`
 	CityID           string             `json:"cityId"`
 	Name             string             `json:"name"`
 	OwnerID          string             `json:"ownerId"`

@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"city_node/internal/domain"
+	"city_node/internal/store"
 )
 
 type workshopMsg interface {
@@ -434,6 +434,13 @@ func (w *WorkshopActor) handleCreatePuzzle(m wMsgCreatePuzzle) domain.CreatePuzz
 	nowUnix := w.now().Unix()
 	pid := fmt.Sprintf("puz_%d_%d", nowUnix, w.seq)
 	code := makePuzzleShareCode(w.seq, nowUnix)
+	for attempts := 0; attempts < 32; attempts++ {
+		if _, exists := w.codeIndex[code]; !exists {
+			break
+		}
+		w.seq++
+		code = makePuzzleShareCode(w.seq, nowUnix)
+	}
 	puz := domain.CityDefensePuzzle{
 		PuzzleID:       pid,
 		ShareCode:      code,
@@ -504,8 +511,8 @@ func (w *WorkshopActor) handleRecordPuzzleClear(m wMsgRecordPuzzleClear) {
 	}
 	nowUnix := w.now().Unix()
 	if rec.Puzzle.Status == "draft" {
-		// 自证可解：作者本人（或带验证标记）亲手守过 3 波后自动转正上架
-		if m.isVerify || m.playerID == rec.Puzzle.AuthorID {
+		// 自证可解：必须由作者本人亲手守过 3 波后才自动转正上架
+		if m.playerID != "" && m.playerID == rec.Puzzle.AuthorID {
 			rec.Puzzle.Status = "published"
 			rec.Puzzle.PublishedAtUnix = nowUnix
 		} else {
@@ -571,18 +578,46 @@ func clonePuzzle(p domain.CityDefensePuzzle) domain.CityDefensePuzzle {
 	return p
 }
 
+const workshopStoreSchemaVersion = 1
+
+type workshopStoreEnvelope struct {
+	SchemaVersion int             `json:"schemaVersion"`
+	Puzzles       []*puzzleRecord `json:"puzzles"`
+}
+
+func decodePuzzleList(raw []byte) ([]*puzzleRecord, error) {
+	var env workshopStoreEnvelope
+	if err := json.Unmarshal(raw, &env); err == nil && (env.SchemaVersion > 0 || env.Puzzles != nil) {
+		return env.Puzzles, nil
+	}
+	var legacy []*puzzleRecord
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, err
+	}
+	return legacy, nil
+}
+
 func (w *WorkshopActor) loadPuzzlesFromDisk() {
 	if w.storePath == "" {
 		return
 	}
-	raw, err := os.ReadFile(w.storePath)
+	var list []*puzzleRecord
+	recovered, err := store.ReadFileWithBackup(w.storePath, func(raw []byte) error {
+		decoded, decErr := decodePuzzleList(raw)
+		if decErr != nil {
+			return decErr
+		}
+		list = decoded
+		return nil
+	})
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("workshop_actor event=load_failed path=%s err=%v", w.storePath, err)
+		}
 		return
 	}
-	var list []*puzzleRecord
-	if err := json.Unmarshal(raw, &list); err != nil {
-		log.Printf("workshop_actor event=load_failed path=%s err=%v", w.storePath, err)
-		return
+	if recovered {
+		log.Printf("workshop_actor event=recovered_from_backup path=%s", w.storePath)
 	}
 	for _, rec := range list {
 		if rec != nil && rec.Puzzle.PuzzleID != "" {
@@ -598,21 +633,18 @@ func (w *WorkshopActor) persistPuzzlesToDisk() {
 	if w.storePath == "" {
 		return
 	}
-	dir := filepath.Dir(w.storePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return
-	}
 	list := make([]*puzzleRecord, 0, len(w.puzzles))
 	for _, rec := range w.puzzles {
 		list = append(list, rec)
 	}
-	raw, err := json.MarshalIndent(list, "", "  ")
+	raw, err := json.MarshalIndent(workshopStoreEnvelope{
+		SchemaVersion: workshopStoreSchemaVersion,
+		Puzzles:       list,
+	}, "", "  ")
 	if err != nil {
 		return
 	}
-	tmp := w.storePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
-		return
+	if err := store.WriteFileAtomic(w.storePath, raw); err != nil {
+		log.Printf("workshop_actor event=persist_failed path=%s err=%v", w.storePath, err)
 	}
-	_ = os.Rename(tmp, w.storePath)
 }
